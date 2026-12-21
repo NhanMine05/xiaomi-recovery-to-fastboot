@@ -206,8 +206,8 @@ def decompress_lz4_legacy(data: bytes) -> bytes:
     return bytes(out)
 
 
-def compress_lz4_legacy(data: bytes) -> bytes:
-    """Compress raw CPIO bytes into a Linux kernel LZ4 legacy stream (8 MiB blocks)."""
+def compress_lz4_legacy(data: bytes, compression: int = 12) -> bytes:
+    """Compress raw CPIO bytes into a Linux kernel LZ4 legacy stream (8 MiB blocks, HC level 12)."""
     try:
         import lz4.block  # type: ignore[import-untyped]
     except ImportError as exc:
@@ -222,7 +222,7 @@ def compress_lz4_legacy(data: bytes) -> bytes:
         comp = lz4.block.compress(
             chunk,
             mode="high_compression",
-            compression=9,
+            compression=compression,
             store_size=False,
         )
         out.extend(struct.pack("<I", len(comp)))
@@ -313,8 +313,10 @@ def _patch_cpio_fstabs(cpio_data: bytes) -> Tuple[bytes, List[str], int]:
 
         i = next_entry
         if name == "TRAILER!!!":
-            # Preserve any trailing 512-byte CPIO block zero padding
-            if i < n:
+            # Drop stale trailing 512-byte zero padding after TRAILER!!! so the rebuilt
+            # CPIO ends cleanly on a 4-byte boundary (matching reference noavb builds).
+            # Only preserve trailing bytes if non-zero (e.g. concatenated CPIO archives).
+            if i < n and any(cpio_data[i:]):
                 out.extend(cpio_data[i:])
             break
 
@@ -425,10 +427,10 @@ def _rebuild_avb_hash_footer(
         0,  # hash_offset, hash_size
         0,
         0,  # signature_offset, signature_size
-        0,
-        0,  # public_key_offset, public_key_size
-        0,
-        0,  # public_key_metadata_offset, public_key_metadata_size
+        desc_sz,
+        0,  # public_key_offset (= desc_sz, AOSP avbtool convention), public_key_size
+        desc_sz,
+        0,  # public_key_metadata_offset (= desc_sz), public_key_metadata_size
         0,  # descriptors_offset
         desc_sz,
         rollback_idx,

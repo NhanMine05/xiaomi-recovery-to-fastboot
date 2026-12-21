@@ -229,6 +229,42 @@ def test_patch_vendor_boot_v4_lz4_legacy_and_avb_hash_footer(tmp_path: Path) -> 
     assert res2.flags_removed == 0
 
 
+def test_patch_vendor_boot_drops_stale_cpio_trailing_zero_padding(tmp_path: Path) -> None:
+    """When original CPIO ends with 512-byte zero padding, rebuilt CPIO ends cleanly at 4-byte boundary."""
+    stock_fstab = "system /system erofs ro wait,slotselect,avb=vbmeta_system,logical,first_stage_mount\n"
+    cpio = _make_cpio_newc([("first_stage_ramdisk/fstab.qcom", stock_fstab.encode("utf-8"))])
+    # Simulate stock 512-byte block zero padding after TRAILER!!!
+    pad_len = (512 - (len(cpio) % 512)) % 512 or 76
+    padded_cpio = cpio + b"\x00" * pad_len
+
+    vr = compress_lz4_legacy(padded_cpio)
+    page_size = 4096
+    dtb = b"\xd0\x0d\xfe\xed" + b"\x11" * 124
+    rt_entry = bytearray(108)
+    struct.pack_into("<3I", rt_entry, 0, len(vr), 0, 1)
+    hdr = bytearray(2128)
+    hdr[0:8] = VNDRBOOT_MAGIC
+    struct.pack_into("<5I", hdr, 8, 4, page_size, 0x10008000, 0x11000000, len(vr))
+    struct.pack_into("<IIQ", hdr, 2096, 2128, len(dtb), 0x11F00000)
+    struct.pack_into("<4I", hdr, 2112, len(rt_entry), 1, 108, 0)
+    raw_img = _pad_to(bytes(hdr), page_size) + _pad_to(vr, page_size) + _pad_to(dtb, page_size) + _pad_to(bytes(rt_entry), page_size)
+
+    in_path = tmp_path / "vendor_boot_padded.img"
+    out_path = tmp_path / "vendor_boot_padded_out.img"
+    in_path.write_bytes(raw_img)
+
+    res = patch_vendor_boot_image(in_path, out_path)
+    assert res.flags_removed == 1
+    out_bytes = out_path.read_bytes()
+    new_vr_size = struct.unpack_from("<I", out_bytes, 24)[0]
+    new_cpio = decompress_lz4_legacy(out_bytes[4096 : 4096 + new_vr_size])
+    # 110-byte CPIO header + 11-byte "TRAILER!!!\0" = 121 -> aligned to 4 = 124 (3 pad NULs)
+    assert new_cpio.endswith(b"TRAILER!!!\x00\x00\x00\x00")
+    assert len(new_cpio) % 4 == 0
+    trailer_end = new_cpio.index(b"TRAILER!!!\x00") + len(b"TRAILER!!!\x00")
+    assert len(new_cpio) == _align(trailer_end, 4)
+
+
 def test_patch_vendor_boot_rejects_non_vndrboot_file(tmp_path: Path) -> None:
     bad = tmp_path / "not_vendor_boot.img"
     bad.write_bytes(b"ANDROID!" + b"\x00" * 4096)
