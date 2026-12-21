@@ -1,0 +1,654 @@
+"""External CLI tool detection, path overrides, and 1-click auto-downloader for ./bin/."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import tarfile
+import tempfile
+import threading
+import urllib.error
+import urllib.request
+import zipfile
+from pathlib import Path
+from typing import Callable, Dict, List, Optional, Tuple
+
+from PySide6.QtCore import QThread, Signal
+
+from core.config_store import (
+    AppSettings,
+    DEFAULT_LPMAKE_URL,
+    DEFAULT_PAYLOAD_DUMPER_API_URL,
+    DEFAULT_PLATFORM_TOOLS_URL,
+)
+from core.models import ToolStatus, get_bin_dir, get_subprocess_creation_flags
+
+
+REQUIRED_PLATFORM_TOOLS_FILES = (
+    "fastboot.exe",
+    "AdbWinApi.dll",
+    "AdbWinUsbApi.dll",
+)
+
+OPTIONAL_PLATFORM_TOOLS_FILES = (
+    "adb.exe",
+    "libwinpthread-1.dll",
+    "make_f2fs.exe",
+    "make_f2fs_casefold.exe",
+    "mke2fs.exe",
+    "mke2fs.conf",
+)
+
+USER_AGENT = "XiaomiRecoveryToFastbootStudio/1.0 (+https://github.com)"
+
+
+class ToolDownloadError(RuntimeError):
+    """Raised when downloading or verifying an external binary fails."""
+
+
+class ToolDownloadCancelled(RuntimeError):
+    """Raised when the user cancels a tool download."""
+
+
+def is_valid_pe_executable(path: Path) -> bool:
+    """Verify file exists, is non-empty, and starts with Windows PE 'MZ' header."""
+    try:
+        if not path.is_file() or path.stat().st_size < 64:
+            return False
+        with path.open("rb") as fh:
+            return fh.read(2) == b"MZ"
+    except OSError:
+        return False
+
+
+def _probe_binary_version(exe: Path, args: List[str]) -> str:
+    """Run a quick non-blocking version probe with short timeout."""
+    try:
+        proc = subprocess.run(
+            [str(exe), *args],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            creationflags=get_subprocess_creation_flags(),
+            errors="replace",
+        )
+        combined = (proc.stdout + "\n" + proc.stderr).strip()
+        for line in combined.splitlines():
+            clean = line.strip()
+            if not clean:
+                continue
+            low = clean.lower()
+            if low.startswith("usage of ") or low.startswith("usage:"):
+                continue
+            if "version" in low or "fastboot" in low or "lpmake" in low:
+                clean = clean.split(" (http")[0].strip()
+                return clean[:96]
+        return ""
+    except Exception:
+        pass
+    return ""
+
+
+class ToolManager:
+    """Detects ./bin/ tools, resolves overrides, and downloads missing tools safely."""
+
+    def __init__(self, settings: AppSettings, bin_dir: Optional[Path] = None) -> None:
+        self.settings = settings
+        self.bin_dir = bin_dir or get_bin_dir()
+
+    @property
+    def default_payload_dumper_path(self) -> Path:
+        return self.bin_dir / "payload-dumper-go.exe"
+
+    @property
+    def default_platform_tools_dir(self) -> Path:
+        return self.bin_dir / "platform-tools"
+
+    @property
+    def default_lpmake_path(self) -> Path:
+        return self.bin_dir / "lpmake.exe"
+
+    def resolve_payload_dumper(self) -> Tuple[Optional[Path], bool]:
+        override = self.settings.payload_dumper_override.strip()
+        if override:
+            candidate = Path(override)
+            if candidate.is_file():
+                return candidate, True
+        if self.default_payload_dumper_path.is_file():
+            return self.default_payload_dumper_path, False
+        return None, False
+
+    def resolve_platform_tools_dir(self) -> Tuple[Optional[Path], bool, List[str]]:
+        override = self.settings.platform_tools_override.strip()
+        if override:
+            candidate = Path(override)
+            if candidate.is_file() and candidate.name.lower() == "fastboot.exe":
+                candidate = candidate.parent
+            if candidate.is_dir():
+                missing = [
+                    f for f in REQUIRED_PLATFORM_TOOLS_FILES if not (candidate / f).is_file()
+                ]
+                return candidate, True, missing
+
+        default_dir = self.default_platform_tools_dir
+        if default_dir.is_dir():
+            missing = [
+                f for f in REQUIRED_PLATFORM_TOOLS_FILES if not (default_dir / f).is_file()
+            ]
+            return default_dir, False, missing
+
+        return None, False, list(REQUIRED_PLATFORM_TOOLS_FILES)
+
+    def resolve_fastboot_exe(self) -> Optional[Path]:
+        pt_dir, _, missing = self.resolve_platform_tools_dir()
+        if pt_dir and "fastboot.exe" not in missing:
+            return pt_dir / "fastboot.exe"
+        # Check system PATH as read-only fallback for device querying if user hasn't downloaded yet
+        sys_fb = shutil.which("fastboot")
+        if sys_fb:
+            return Path(sys_fb)
+        return None
+
+    def resolve_lpmake(self) -> Tuple[Optional[Path], bool]:
+        override = self.settings.lpmake_override.strip()
+        if override:
+            candidate = Path(override)
+            if candidate.is_file():
+                return candidate, True
+        if self.default_lpmake_path.is_file():
+            return self.default_lpmake_path, False
+        return None, False
+
+    def find_system_platform_tools_dir(self) -> Optional[Path]:
+        """Locate platform-tools on system PATH if present (for optional quick import)."""
+        sys_fb = shutil.which("fastboot")
+        if not sys_fb:
+            return None
+        folder = Path(sys_fb).resolve().parent
+        if all((folder / f).is_file() for f in REQUIRED_PLATFORM_TOOLS_FILES):
+            return folder
+        return None
+
+    def get_all_statuses(self, probe_versions: bool = False) -> Dict[str, ToolStatus]:
+        statuses: Dict[str, ToolStatus] = {}
+
+        pd_path, pd_custom = self.resolve_payload_dumper()
+        pd_ver = _probe_binary_version(pd_path, ["-h"]) if (probe_versions and pd_path) else ""
+        statuses["payload_dumper"] = ToolStatus(
+            key="payload_dumper",
+            display_name="payload-dumper-go.exe",
+            found=pd_path is not None and is_valid_pe_executable(pd_path),
+            path=pd_path,
+            is_custom_override=pd_custom,
+            version_info=pd_ver,
+            missing_files=[] if pd_path else ["payload-dumper-go.exe"],
+            required_for="core",
+            download_url=self.settings.payload_dumper_api_url or DEFAULT_PAYLOAD_DUMPER_API_URL,
+        )
+
+        pt_dir, pt_custom, pt_missing = self.resolve_platform_tools_dir()
+        fb_exe = (pt_dir / "fastboot.exe") if (pt_dir and "fastboot.exe" not in pt_missing) else None
+        pt_ver = (
+            _probe_binary_version(fb_exe, ["--version"])
+            if (probe_versions and fb_exe)
+            else ""
+        )
+        statuses["platform_tools"] = ToolStatus(
+            key="platform_tools",
+            display_name="Android Platform-Tools",
+            found=pt_dir is not None and len(pt_missing) == 0,
+            path=pt_dir,
+            is_custom_override=pt_custom,
+            version_info=pt_ver,
+            missing_files=pt_missing,
+            required_for="core",
+            download_url=self.settings.platform_tools_url or DEFAULT_PLATFORM_TOOLS_URL,
+        )
+
+        lp_path, lp_custom = self.resolve_lpmake()
+        lp_ver = _probe_binary_version(lp_path, ["--help"]) if (probe_versions and lp_path) else ""
+        statuses["lpmake"] = ToolStatus(
+            key="lpmake",
+            display_name="lpmake.exe",
+            found=lp_path is not None and is_valid_pe_executable(lp_path),
+            path=lp_path,
+            is_custom_override=lp_custom,
+            version_info=lp_ver,
+            missing_files=[] if lp_path else ["lpmake.exe"],
+            required_for="super_mode",
+            download_url=self.settings.lpmake_download_url or DEFAULT_LPMAKE_URL,
+        )
+
+        return statuses
+
+    def import_system_platform_tools(self) -> Path:
+        """Copy required platform-tools files from system PATH into ./bin/platform-tools/."""
+        src_dir = self.find_system_platform_tools_dir()
+        if not src_dir:
+            raise ToolDownloadError("No complete platform-tools installation found on system PATH.")
+        dest_dir = self.default_platform_tools_dir
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        for name in REQUIRED_PLATFORM_TOOLS_FILES + OPTIONAL_PLATFORM_TOOLS_FILES:
+            src_file = src_dir / name
+            if src_file.is_file():
+                shutil.copy2(src_file, dest_dir / name)
+        return dest_dir
+
+    def download_tool(
+        self,
+        tool_key: str,
+        progress_cb: Optional[Callable[[int, int, str], None]] = None,
+        log_cb: Optional[Callable[[str, str], None]] = None,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> Path:
+        """Download, verify, and install a binary into ./bin/."""
+        self.bin_dir.mkdir(parents=True, exist_ok=True)
+
+        if tool_key == "payload_dumper":
+            url = self.settings.payload_dumper_api_url.strip() or DEFAULT_PAYLOAD_DUMPER_API_URL
+            return self._download_payload_dumper(url, progress_cb, log_cb, cancel_event)
+        if tool_key == "platform_tools":
+            url = self.settings.platform_tools_url.strip() or DEFAULT_PLATFORM_TOOLS_URL
+            return self._download_platform_tools(url, progress_cb, log_cb, cancel_event)
+        if tool_key == "lpmake":
+            url = self.settings.lpmake_download_url.strip() or DEFAULT_LPMAKE_URL
+            return self._download_lpmake(url, progress_cb, log_cb, cancel_event)
+        raise ToolDownloadError(f"Unknown tool key: {tool_key}")
+
+    def _emit_log(self, log_cb: Optional[Callable[[str, str], None]], level: str, msg: str) -> None:
+        if log_cb:
+            log_cb(level, msg)
+
+    def _check_cancel(self, cancel_event: Optional[threading.Event]) -> None:
+        if cancel_event and cancel_event.is_set():
+            raise ToolDownloadCancelled("Download cancelled by user.")
+
+    def _fetch_json(self, url: str, cancel_event: Optional[threading.Event]) -> dict:
+        self._check_cancel(cancel_event)
+        req = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": USER_AGENT,
+                "Accept": "application/vnd.github+json",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                data = resp.read().decode("utf-8", errors="replace")
+            return json.loads(data)
+        except urllib.error.HTTPError as exc:
+            raise ToolDownloadError(f"HTTP {exc.code} fetching {url}: {exc.reason}") from exc
+        except urllib.error.URLError as exc:
+            raise ToolDownloadError(f"Network error fetching {url}: {exc.reason}") from exc
+
+    def _stream_download(
+        self,
+        url: str,
+        dest_file: Path,
+        progress_cb: Optional[Callable[[int, int, str], None]],
+        cancel_event: Optional[threading.Event],
+    ) -> str:
+        """Stream a URL to dest_file while calculating SHA-256 and reporting progress."""
+        self._check_cancel(cancel_event)
+        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+        sha = hashlib.sha256()
+        part_file = dest_file.with_suffix(dest_file.suffix + ".part")
+
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                total_header = resp.headers.get("Content-Length")
+                total_bytes = int(total_header) if total_header and total_header.isdigit() else 0
+                downloaded = 0
+                with part_file.open("wb") as out:
+                    while True:
+                        self._check_cancel(cancel_event)
+                        chunk = resp.read(65536)
+                        if not chunk:
+                            break
+                        out.write(chunk)
+                        sha.update(chunk)
+                        downloaded += len(chunk)
+                        if progress_cb:
+                            progress_cb(downloaded, total_bytes, f"Downloading {dest_file.name}")
+
+            if part_file.stat().st_size == 0:
+                raise ToolDownloadError(f"Downloaded file is empty: {url}")
+
+            part_file.replace(dest_file)
+            return sha.hexdigest()
+        except ToolDownloadCancelled:
+            part_file.unlink(missing_ok=True)
+            raise
+        except Exception as exc:
+            part_file.unlink(missing_ok=True)
+            if isinstance(exc, ToolDownloadError):
+                raise
+            raise ToolDownloadError(f"Download failed for {url}: {exc}") from exc
+
+    def _resolve_github_release_asset(
+        self,
+        api_url: str,
+        preferred_patterns: Tuple[str, ...],
+        log_cb: Optional[Callable[[str, str], None]],
+        cancel_event: Optional[threading.Event],
+    ) -> Tuple[str, str, Optional[str]]:
+        """Query GitHub Releases API and return (asset_name, download_url, expected_sha256)."""
+        self._emit_log(log_cb, "INFO", f"Querying release metadata: {api_url}")
+        release = self._fetch_json(api_url, cancel_event)
+        assets = release.get("assets", [])
+        if not assets:
+            raise ToolDownloadError(f"No release assets found at {api_url}")
+
+        chosen = None
+        for pattern in preferred_patterns:
+            for asset in assets:
+                name = str(asset.get("name", "")).lower()
+                if all(tok in name for tok in pattern.split()):
+                    chosen = asset
+                    break
+            if chosen:
+                break
+
+        if not chosen:
+            # Fallback: any asset containing windows or .exe/.zip
+            for asset in assets:
+                name = str(asset.get("name", "")).lower()
+                if "win" in name or name.endswith(".exe") or name.endswith(".zip"):
+                    chosen = asset
+                    break
+
+        if not chosen:
+            raise ToolDownloadError(
+                f"No compatible Windows release asset found in {release.get('tag_name', 'latest')}."
+            )
+
+        asset_name = str(chosen["name"])
+        download_url = str(chosen["browser_download_url"])
+
+        # Optional SHA-256 checksum lookup if release ships checksums file
+        expected_sha: Optional[str] = None
+        for asset in assets:
+            name = str(asset.get("name", "")).lower()
+            if "checksum" in name or name.endswith(".sha256") or name.endswith("sha256.txt"):
+                try:
+                    req = urllib.request.Request(
+                        str(asset["browser_download_url"]),
+                        headers={"User-Agent": USER_AGENT},
+                    )
+                    with urllib.request.urlopen(req, timeout=15) as resp:
+                        text = resp.read().decode("utf-8", errors="replace")
+                    for line in text.splitlines():
+                        parts = line.strip().split()
+                        if len(parts) >= 2 and asset_name.lower() in parts[-1].lower():
+                            if len(parts[0]) == 64:
+                                expected_sha = parts[0].lower()
+                                break
+                except Exception:
+                    pass
+                break
+
+        return asset_name, download_url, expected_sha
+
+    def _extract_single_binary(
+        self,
+        archive_path: Path,
+        binary_name: str,
+        dest_exe: Path,
+        log_cb: Optional[Callable[[str, str], None]],
+    ) -> Path:
+        """Extract a target .exe safely from .zip, .tar.gz/.tgz, or direct .exe download."""
+        lower_name = archive_path.name.lower()
+
+        if lower_name.endswith(".exe"):
+            if not is_valid_pe_executable(archive_path):
+                raise ToolDownloadError(f"Downloaded file is not a valid Windows executable: {archive_path.name}")
+            shutil.copy2(archive_path, dest_exe)
+            return dest_exe
+
+        with tempfile.TemporaryDirectory(prefix="xrf_extract_") as tmp:
+            tmp_dir = Path(tmp)
+            extracted_candidate: Optional[Path] = None
+
+            if lower_name.endswith(".zip"):
+                with zipfile.ZipFile(archive_path, "r") as zf:
+                    bad = zf.testzip()
+                    if bad is not None:
+                        raise ToolDownloadError(f"Corrupt ZIP archive (failed CRC on {bad}).")
+                    for info in zf.infolist():
+                        if info.is_dir():
+                            continue
+                        base = Path(info.filename).name
+                        base_low = base.lower()
+                        if base_low == binary_name.lower():
+                            out_path = tmp_dir / binary_name
+                            with zf.open(info, "r") as src, out_path.open("wb") as dst:
+                                shutil.copyfileobj(src, dst)
+                            extracted_candidate = out_path
+                        elif base_low.endswith(".dll"):
+                            dll_out = dest_exe.parent / base
+                            with zf.open(info, "r") as src, dll_out.open("wb") as dst:
+                                shutil.copyfileobj(src, dst)
+
+            elif lower_name.endswith(".tar.gz") or lower_name.endswith(".tgz"):
+                with tarfile.open(archive_path, "r:gz") as tf:
+                    for member in tf.getmembers():
+                        if not member.isfile():
+                            continue
+                        base = Path(member.name).name
+                        base_low = base.lower()
+                        if base_low == binary_name.lower():
+                            out_path = tmp_dir / binary_name
+                            src = tf.extractfile(member)
+                            if src is not None:
+                                with src, out_path.open("wb") as dst:
+                                    shutil.copyfileobj(src, dst)
+                                extracted_candidate = out_path
+                        elif base_low.endswith(".dll"):
+                            src = tf.extractfile(member)
+                            if src is not None:
+                                with src, (dest_exe.parent / base).open("wb") as dst:
+                                    shutil.copyfileobj(src, dst)
+            else:
+                raise ToolDownloadError(f"Unsupported archive format: {archive_path.name}")
+
+            if not extracted_candidate or not is_valid_pe_executable(extracted_candidate):
+                raise ToolDownloadError(
+                    f"Could not find a valid {binary_name} inside {archive_path.name}."
+                )
+
+            self._emit_log(log_cb, "OK", f"Verified Windows PE executable: {binary_name}")
+            shutil.copy2(extracted_candidate, dest_exe)
+            return dest_exe
+
+    def _download_payload_dumper(
+        self,
+        url: str,
+        progress_cb: Optional[Callable[[int, int, str], None]],
+        log_cb: Optional[Callable[[str, str], None]],
+        cancel_event: Optional[threading.Event],
+    ) -> Path:
+        expected_sha: Optional[str] = None
+        if "api.github.com" in url:
+            asset_name, dl_url, expected_sha = self._resolve_github_release_asset(
+                url,
+                ("windows amd64 .tar.gz", "windows amd64 .zip", "windows_amd64", "windows x86_64"),
+                log_cb,
+                cancel_event,
+            )
+        else:
+            dl_url = url
+            asset_name = Path(url.split("?")[0]).name or "payload-dumper-go.tar.gz"
+
+        with tempfile.TemporaryDirectory(prefix="xrf_pd_") as tmp:
+            archive_path = Path(tmp) / asset_name
+            self._emit_log(log_cb, "INFO", f"Downloading {dl_url}")
+            actual_sha = self._stream_download(dl_url, archive_path, progress_cb, cancel_event)
+            if expected_sha and actual_sha.lower() != expected_sha.lower():
+                raise ToolDownloadError(
+                    f"SHA-256 integrity check failed for {asset_name} "
+                    f"(expected {expected_sha[:12]}..., got {actual_sha[:12]}...)."
+                )
+            if expected_sha:
+                self._emit_log(log_cb, "OK", f"SHA-256 verified: {actual_sha[:16]}...")
+            dest = self._extract_single_binary(
+                archive_path, "payload-dumper-go.exe", self.default_payload_dumper_path, log_cb
+            )
+            self._emit_log(log_cb, "OK", f"Installed payload-dumper-go.exe -> {dest}")
+            return dest
+
+    def _download_platform_tools(
+        self,
+        url: str,
+        progress_cb: Optional[Callable[[int, int, str], None]],
+        log_cb: Optional[Callable[[str, str], None]],
+        cancel_event: Optional[threading.Event],
+    ) -> Path:
+        with tempfile.TemporaryDirectory(prefix="xrf_pt_") as tmp:
+            archive_path = Path(tmp) / "platform-tools-latest-windows.zip"
+            self._emit_log(log_cb, "INFO", f"Downloading Android Platform-Tools from {url}")
+            self._stream_download(url, archive_path, progress_cb, cancel_event)
+
+            self._emit_log(log_cb, "INFO", "Verifying ZIP integrity...")
+            dest_dir = self.default_platform_tools_dir
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            wanted = {
+                name.lower(): name
+                for name in (REQUIRED_PLATFORM_TOOLS_FILES + OPTIONAL_PLATFORM_TOOLS_FILES)
+            }
+
+            with zipfile.ZipFile(archive_path, "r") as zf:
+                bad = zf.testzip()
+                if bad is not None:
+                    raise ToolDownloadError(f"Corrupt platform-tools ZIP (CRC failure on {bad}).")
+                for info in zf.infolist():
+                    if info.is_dir():
+                        continue
+                    base = Path(info.filename).name.lower()
+                    if base in wanted:
+                        out_file = dest_dir / wanted[base]
+                        with zf.open(info, "r") as src, out_file.open("wb") as dst:
+                            shutil.copyfileobj(src, dst)
+
+            missing = [f for f in REQUIRED_PLATFORM_TOOLS_FILES if not (dest_dir / f).is_file()]
+            if missing:
+                raise ToolDownloadError(
+                    f"Extracted platform-tools archive is missing required files: {', '.join(missing)}"
+                )
+            if not is_valid_pe_executable(dest_dir / "fastboot.exe"):
+                raise ToolDownloadError("Extracted fastboot.exe failed PE integrity check.")
+
+            self._emit_log(log_cb, "OK", f"Installed Android Platform-Tools -> {dest_dir}")
+            return dest_dir
+
+    def _download_lpmake(
+        self,
+        url: str,
+        progress_cb: Optional[Callable[[int, int, str], None]],
+        log_cb: Optional[Callable[[str, str], None]],
+        cancel_event: Optional[threading.Event],
+    ) -> Path:
+        expected_sha: Optional[str] = None
+        companion_dlls: List[Tuple[str, str]] = []
+
+        if "api.github.com" in url:
+            self._emit_log(log_cb, "INFO", f"Querying release metadata: {url}")
+            release = self._fetch_json(url, cancel_event)
+            assets = release.get("assets", [])
+            if not assets:
+                raise ToolDownloadError(f"No release assets found at {url}")
+
+            # Prefer exact lpmake.exe or windows lpmake archive
+            chosen = None
+            for asset in assets:
+                if str(asset.get("name", "")).lower() == "lpmake.exe":
+                    chosen = asset
+                    break
+            if not chosen:
+                asset_name, dl_url, expected_sha = self._resolve_github_release_asset(
+                    url,
+                    ("lpmake win .zip", "lpmake windows .zip", "lpmake .zip", "win .zip", "lpmake .exe"),
+                    log_cb,
+                    cancel_event,
+                )
+            else:
+                asset_name = str(chosen["name"])
+                dl_url = str(chosen["browser_download_url"])
+
+            # Also collect companion runtime DLLs (e.g. cygwin1.dll) shipped in the same release
+            for asset in assets:
+                a_name = str(asset.get("name", ""))
+                if a_name.lower().endswith(".dll"):
+                    companion_dlls.append((a_name, str(asset["browser_download_url"])))
+        else:
+            dl_url = url
+            asset_name = Path(url.split("?")[0]).name or "lpmake.exe"
+
+        with tempfile.TemporaryDirectory(prefix="xrf_lp_") as tmp:
+            archive_path = Path(tmp) / asset_name
+            self._emit_log(log_cb, "INFO", f"Downloading {asset_name} from {dl_url}")
+            actual_sha = self._stream_download(dl_url, archive_path, progress_cb, cancel_event)
+            if expected_sha and actual_sha.lower() != expected_sha.lower():
+                raise ToolDownloadError(f"SHA-256 verification failed for {asset_name}.")
+            dest = self._extract_single_binary(
+                archive_path, "lpmake.exe", self.default_lpmake_path, log_cb
+            )
+
+            # Download any companion runtime DLLs next to lpmake.exe
+            for dll_name, dll_url in companion_dlls:
+                dll_tmp = Path(tmp) / dll_name
+                self._emit_log(log_cb, "INFO", f"Downloading companion runtime {dll_name}...")
+                self._stream_download(dll_url, dll_tmp, progress_cb, cancel_event)
+                if not is_valid_pe_executable(dll_tmp):
+                    raise ToolDownloadError(f"Downloaded {dll_name} failed PE header verification.")
+                shutil.copy2(dll_tmp, self.bin_dir / dll_name)
+                self._emit_log(log_cb, "OK", f"Installed companion runtime -> {self.bin_dir / dll_name}")
+
+            self._emit_log(log_cb, "OK", f"Installed lpmake.exe -> {dest}")
+            return dest
+
+
+class ToolDownloadWorker(QThread):
+    """Non-blocking Qt worker for downloading one or multiple tools with cancel support."""
+
+    progress = Signal(str, int, int, str)  # tool_key, downloaded, total, status
+    log_message = Signal(str, str)  # level, text
+    tool_finished = Signal(str, bool, str)  # tool_key, ok, message
+    all_finished = Signal(bool)
+
+    def __init__(self, tool_manager: ToolManager, tool_keys: List[str], parent=None) -> None:
+        super().__init__(parent)
+        self.tool_manager = tool_manager
+        self.tool_keys = list(tool_keys)
+        self._cancel_event = threading.Event()
+
+    def cancel(self) -> None:
+        self._cancel_event.set()
+
+    def run(self) -> None:
+        all_ok = True
+        for key in self.tool_keys:
+            if self._cancel_event.is_set():
+                all_ok = False
+                self.tool_finished.emit(key, False, "Cancelled")
+                break
+            try:
+                path = self.tool_manager.download_tool(
+                    key,
+                    progress_cb=lambda d, t, s, k=key: self.progress.emit(k, d, t, s),
+                    log_cb=lambda lvl, msg: self.log_message.emit(lvl, msg),
+                    cancel_event=self._cancel_event,
+                )
+                self.tool_finished.emit(key, True, str(path))
+            except ToolDownloadCancelled:
+                all_ok = False
+                self.log_message.emit("WARN", f"Download cancelled for {key}.")
+                self.tool_finished.emit(key, False, "Cancelled")
+                break
+            except Exception as exc:
+                all_ok = False
+                self.log_message.emit("ERROR", f"Failed to download {key}: {exc}")
+                self.tool_finished.emit(key, False, str(exc))
+        self.all_finished.emit(all_ok)

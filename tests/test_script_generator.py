@@ -1,0 +1,136 @@
+"""Unit tests for core/script_generator.py: safety guards, AVB toggles, Hybrid & MiFlash scripts."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from core.models import ConversionMode
+from core.script_generator import generate_flash_script, write_conversion_scripts
+
+
+def test_hybrid_flash_all_contains_codename_guard_fastbootd_and_wipe_never_lock() -> None:
+    script = generate_flash_script(
+        codename="corot",
+        allowed_codenames=["corot", "corot_global"],
+        mode=ConversionMode.HYBRID_FASTBOOTD,
+        physical_partitions=["boot", "dtbo", "vbmeta", "vbmeta_system", "modem"],
+        logical_partitions=["system", "vendor", "product", "mi_ext"],
+        wipe_data=True,
+        disable_avb=False,
+        rom_version="OS1.0.12.0.UMLMIXM",
+    )
+
+    # Embedded codename guard
+    assert 'getvar product' in script
+    assert 'if /i "%ACTUAL_DEVICE%"=="corot"' in script
+    assert 'if /i "%ACTUAL_DEVICE%"=="corot_global"' in script
+
+    # Interactive error recovery handler (Skip / Retry / Abort) for partition flashes
+    assert ":ask_on_error" in script
+    assert 'choice /c SRA' in script
+    assert 'call :ask_on_error "boot"' in script
+    assert 'call :ask_on_error "system_a"' in script
+
+    # Codename mismatch must remain strictly non-skippable (goes straight to :error)
+    mismatch_block = script[script.index('if "%CODENAME_MATCH%"=="0"'):script.index("Phase 1 (Bootloader)")]
+    assert "goto :error" in mismatch_block
+    assert "ask_on_error" not in mismatch_block
+
+    # Phase 1 bootloader physical flashes before reboot fastboot
+    idx_modem = script.index("flash modem")
+    idx_boot = script.index("flash boot")
+    idx_reboot_fb = script.index('"%FASTBOOT%" reboot fastboot')
+    idx_sys = script.index("flash system_a")
+    idx_set_active = script.index('"%FASTBOOT%" set_active a')
+    idx_erase_user = script.index('"%FASTBOOT%" erase userdata')
+    idx_erase_meta = script.index('"%FASTBOOT%" erase metadata')
+    idx_reboot = script.rindex('"%FASTBOOT%" reboot')
+
+    assert idx_modem < idx_boot < idx_reboot_fb < idx_sys < idx_set_active < idx_erase_meta < idx_erase_user < idx_reboot
+
+    # AVB disabled is False -> no verity flags
+    assert "--disable-verity" not in script
+    assert "--disable-verification" not in script
+
+    # STRICT SAFETY RULE: NEVER emit bootloader relock commands
+    lower = script.lower()
+    assert "oem lock" not in lower
+    assert "flashing lock" not in lower
+    assert "flash_all_lock" not in lower
+
+
+def test_hybrid_flash_keep_data_preserves_userdata_and_toggles_avb() -> None:
+    script = generate_flash_script(
+        codename="mondrian",
+        allowed_codenames=["mondrian"],
+        mode=ConversionMode.HYBRID_FASTBOOTD,
+        physical_partitions=["boot", "dtbo", "vbmeta", "vbmeta_system", "vbmeta_vendor"],
+        logical_partitions=["system", "vendor"],
+        wipe_data=False,
+        disable_avb=True,
+    )
+
+    # AVB flags applied ONLY to vbmeta* partitions
+    assert '--disable-verity --disable-verification flash vbmeta ' in script
+    assert '--disable-verity --disable-verification flash vbmeta_system ' in script
+    assert '--disable-verity --disable-verification flash vbmeta_vendor ' in script
+    assert '--disable-verity --disable-verification flash boot ' not in script
+    assert '--disable-verity --disable-verification flash dtbo ' not in script
+
+    # Keep data mode must NOT erase userdata or metadata
+    assert "erase userdata" not in script.lower()
+    assert "erase metadata" not in script.lower()
+
+    # No lock commands
+    assert "oem lock" not in script.lower()
+    assert "flashing lock" not in script.lower()
+
+
+def test_miflash_super_script_flashes_super_in_bootloader_without_fastbootd() -> None:
+    script = generate_flash_script(
+        codename="houji",
+        allowed_codenames=["houji"],
+        mode=ConversionMode.MIFLASH_SUPER,
+        physical_partitions=["boot", "init_boot", "dtbo", "vbmeta"],
+        logical_partitions=["system", "vendor", "product"],
+        wipe_data=True,
+        disable_avb=True,
+    )
+
+    assert 'getvar product' in script
+    assert 'if /i "%ACTUAL_DEVICE%"=="houji"' in script
+    assert 'flash super "%IMAGES_DIR%\\super.img"' in script
+    assert "reboot fastboot" not in script.lower()
+    assert "flash system_a" not in script.lower()
+    assert "--disable-verity --disable-verification flash vbmeta " in script
+    assert "oem lock" not in script.lower()
+    assert "flashing lock" not in script.lower()
+
+
+def test_write_conversion_scripts_never_creates_flash_all_lock_bat(tmp_path: Path) -> None:
+    # Even if a stale flash_all_lock.bat pre-existed, writer must remove it
+    stale_lock = tmp_path / "flash_all_lock.bat"
+    stale_lock.write_text("fastboot oem lock", encoding="utf-8")
+
+    outputs = write_conversion_scripts(
+        output_dir=tmp_path,
+        codename="fuxi",
+        allowed_codenames=["fuxi"],
+        mode=ConversionMode.HYBRID_FASTBOOTD,
+        physical_partitions=["boot", "vbmeta"],
+        logical_partitions=["system", "vendor"],
+        disable_avb=False,
+        rom_version="OS2.0.1.0.UMCMIXM",
+        android_version="15",
+    )
+
+    assert outputs["flash_all"].is_file()
+    assert outputs["flash_all_except_data"].is_file()
+    assert outputs["manifest"].is_file()
+    assert not (tmp_path / "flash_all_lock.bat").exists()
+
+    for key in ("flash_all", "flash_all_except_data"):
+        content = outputs[key].read_text(encoding="utf-8").lower()
+        assert "oem lock" not in content
+        assert "flashing lock" not in content
+        assert "flash_all_lock" not in content

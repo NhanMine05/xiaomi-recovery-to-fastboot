@@ -1,0 +1,35 @@
+# Python & Virtual Environment
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+
+# PyInstaller build artifacts
+build/
+dist/
+
+# Runtime binaries, user config, and ROM outputs
+bin/
+output/
+config.json
+*.stackdump
+*.part
+*.patching
+
+# Large ROM & partition image files
+*.zip
+*.tgz
+*.img
+
+# OS & Editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Local design generation workspace
+design-system/
+.impeccable/
