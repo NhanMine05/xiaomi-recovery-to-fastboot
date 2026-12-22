@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import shutil
+import ssl
 import subprocess
 import tarfile
 import tempfile
@@ -116,6 +117,24 @@ def _ensure_executable(path: Path) -> None:
         os.chmod(path, mode | 0o755)
     except OSError:
         pass
+
+
+def _build_ssl_context() -> Optional[ssl.SSLContext]:
+    """Use the host CA bundle on Linux/PyInstaller where bundled OpenSSL lacks default cert paths."""
+    if IS_WINDOWS:
+        return None
+    for candidate in (
+        os.environ.get("SSL_CERT_FILE", ""),
+        "/etc/ssl/certs/ca-bundle.crt",
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/pki/tls/certs/ca-bundle.crt",
+    ):
+        if candidate and os.path.isfile(candidate):
+            try:
+                return ssl.create_default_context(cafile=candidate)
+            except OSError:
+                continue
+    return None
 
 
 def _probe_binary_version(exe: Path, args: List[str]) -> str:
@@ -403,7 +422,7 @@ class ToolManager:
             },
         )
         try:
-            with urllib.request.urlopen(req, timeout=20) as resp:
+            with urllib.request.urlopen(req, timeout=20, context=_build_ssl_context()) as resp:
                 data = resp.read().decode("utf-8", errors="replace")
             return json.loads(data)
         except urllib.error.HTTPError as exc:
@@ -425,7 +444,7 @@ class ToolManager:
         part_file = dest_file.with_suffix(dest_file.suffix + ".part")
 
         try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
+            with urllib.request.urlopen(req, timeout=30, context=_build_ssl_context()) as resp:
                 total_header = resp.headers.get("Content-Length")
                 total_bytes = int(total_header) if total_header and total_header.isdigit() else 0
                 downloaded = 0
@@ -511,7 +530,7 @@ class ToolManager:
                         str(asset["browser_download_url"]),
                         headers={"User-Agent": USER_AGENT},
                     )
-                    with urllib.request.urlopen(req, timeout=15) as resp:
+                    with urllib.request.urlopen(req, timeout=15, context=_build_ssl_context()) as resp:
                         text = resp.read().decode("utf-8", errors="replace")
                     for line in text.splitlines():
                         parts = line.strip().split()

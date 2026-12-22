@@ -37,7 +37,7 @@ Name=Xiaomi Recovery-to-Fastboot Studio
 GenericName=Xiaomi ROM Converter & Fastboot Studio
 Comment=Convert Xiaomi Recovery ROMs to Fastboot, Direct Flash, ADB Debloat, Scrcpy & Vendor Boot No-AVB
 Exec=$INSTALL_DIR/XiaomiRecoveryToFastbootStudio
-Icon=xiaomi-recovery-to-fastboot
+Icon=$ICON_DIR/xiaomi-recovery-to-fastboot.svg
 Terminal=false
 Categories=Utility;Development;System;
 Keywords=xiaomi;miui;hyperos;fastboot;adb;rom;scrcpy;debloat;
@@ -45,6 +45,8 @@ StartupWMClass=xiaomi-recovery-to-fastboot
 EOF
 chmod 644 "$APP_DIR/xiaomi-recovery-to-fastboot.desktop"
 command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$APP_DIR" || true
+command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -f -t "$HOME/.local/share/icons/hicolor" 2>/dev/null || true
+command -v kbuildsycoca6 >/dev/null 2>&1 && kbuildsycoca6 --noincremental 2>/dev/null || true
 
 echo "[3/3] Checking CachyOS / Arch USB permissions (android-udev)..."
 if command -v pacman >/dev/null 2>&1; then

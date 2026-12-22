@@ -171,6 +171,11 @@ class ScrcpyController(QObject):
             proc.setWorkingDirectory(str(scrcpy_exe.parent))
 
         env = QProcessEnvironment.systemEnvironment()
+        # Strip PyInstaller's LD_LIBRARY_PATH on Linux so scrcpy/FFmpeg doesn't clash with system VA-API / Mesa / NVIDIA drivers
+        if env.contains("LD_LIBRARY_PATH_ORIG"):
+            env.insert("LD_LIBRARY_PATH", env.value("LD_LIBRARY_PATH_ORIG"))
+        elif env.contains("LD_LIBRARY_PATH") and ("_MEI" in env.value("LD_LIBRARY_PATH")):
+            env.remove("LD_LIBRARY_PATH")
         # Reuse the app's resolved platform-tools adb.exe to prevent Windows ADB server version conflicts
         if adb_exe and adb_exe.is_file():
             env.insert("ADB", str(adb_exe))
