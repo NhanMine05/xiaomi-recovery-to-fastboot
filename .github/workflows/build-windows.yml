@@ -45,11 +45,10 @@ jobs:
         env:
           QT_QPA_PLATFORM: offscreen
         run: |
-          $exe = "dist\XiaomiRecoveryToFastbootStudio.exe"
-          if (-not (Test-Path $exe)) { throw "Build failed: $exe not found." }
+          $exe = (Resolve-Path "dist\XiaomiRecoveryToFastbootStudio.exe").Path
           Get-Item $exe | Select-Object Name, Length
-          & $exe --smoke-test
-          if ($LASTEXITCODE -ne 0) { throw "Windows EXE smoke-test failed with exit code $LASTEXITCODE" }
+          $p = Start-Process -FilePath $exe -ArgumentList "--smoke-test" -NoNewWindow -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Windows EXE smoke-test failed with exit code $($p.ExitCode)" }
 
       - name: Upload Windows EXE artifact
         uses: actions/upload-artifact@v4
@@ -60,18 +59,19 @@ jobs:
 
   build-linux:
     name: Pytest & PyInstaller (Linux x64 / CachyOS)
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Install Qt6 headless runtime libraries
+        env:
+          DEBIAN_FRONTEND: noninteractive
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libxcb-cursor0 libegl1 libxkbcommon0 libdbus-1-3 \
-            libgl1 libfontconfig1 libglib2.0-0 libxkbcommon-x11-0 \
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            libxcb-cursor0 libxkbcommon-x11-0 libegl1 libgl1 libdbus-1-3 \
             libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-randr0 \
             libxcb-render-util0 libxcb-shape0 libxcb-xinerama0 libxcb-xkb1
 
