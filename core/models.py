@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import sys
 from dataclasses import dataclass, field
 from enum import Enum
@@ -11,7 +12,7 @@ from typing import Dict, List, Optional
 
 
 APP_NAME = "Xiaomi Recovery-to-Fastboot Studio"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 
 # Fallback logical partition names when dynamic_partitions_info.txt is missing or empty.
 DEFAULT_LOGICAL_PARTITIONS: frozenset[str] = frozenset(
@@ -29,14 +30,10 @@ DEFAULT_LOGICAL_PARTITIONS: frozenset[str] = frozenset(
     }
 )
 
-# Partitions supporting --disable-verity --disable-verification when AVB disable is toggled.
-VBMETA_PARTITIONS: frozenset[str] = frozenset(
-    {
-        "vbmeta",
-        "vbmeta_system",
-        "vbmeta_vendor",
-    }
-)
+STRICT_DECIMAL_INT_RE = re.compile(r"^\d+$")
+STRICT_HEX_INT_RE = re.compile(r"^0[xX][0-9a-fA-F]+$")
+
+MODEM_BASE_NAMES: frozenset[str] = frozenset({"modem", "modemfirmware"})
 
 # Standard Android SDK level -> Android marketing version mapping.
 SDK_TO_ANDROID_VERSION: Dict[str, str] = {
@@ -74,6 +71,21 @@ class FlashMode(str, Enum):
 class PartitionType(str, Enum):
     PHYSICAL = "physical"
     LOGICAL = "logical"
+
+
+class RebootTarget(str, Enum):
+    SYSTEM = "system"
+    BOOTLOADER = "bootloader"
+    FASTBOOTD = "fastbootd"
+    RECOVERY = "recovery"
+    EDL = "edl"
+
+
+class SlotTarget(str, Enum):
+    DEFAULT = "default"
+    SLOT_A = "a"
+    SLOT_B = "b"
+    BOTH = "both"
 
 
 def get_app_root() -> Path:
@@ -170,6 +182,52 @@ def parse_size_bytes(raw: str, assume_hex_if_plain: bool = False) -> int:
     return val
 
 
+def parse_strict_super_size(raw: str) -> int:
+    """Strictly parse a positive super partition size: base-10 integer bytes or 0x-prefixed hex.
+
+    Rejects empty values, zero/negative numbers, suffixes (e.g. '9GB'), and plain hex without '0x'.
+    """
+    text = raw.strip()
+    if not text:
+        raise ValueError("Super partition size is required.")
+
+    if STRICT_DECIMAL_INT_RE.match(text):
+        val = int(text, 10)
+    elif STRICT_HEX_INT_RE.match(text):
+        val = int(text, 16)
+    else:
+        raise ValueError(
+            "Invalid format. Enter a positive integer in bytes (e.g. 9126805504) "
+            "or a 0x-prefixed hex value (e.g. 0x220000000)."
+        )
+
+    if val <= 0:
+        raise ValueError("Super partition size must be greater than 0 bytes.")
+    return val
+
+
+def normalize_partition_base_name(name: str) -> str:
+    """Normalize a partition or .img filename to its lowercase slot-less base name."""
+    base = name.strip().lower()
+    if base.endswith(".img"):
+        base = base[:-4]
+    for suffix in ("_ab", "_a", "_b"):
+        if base.endswith(suffix):
+            base = base[: -len(suffix)]
+            break
+    return base
+
+
+def is_modem_partition(name: str) -> bool:
+    """Return True if name matches modem / modemfirmware (including _a / _b / _ab slot variants)."""
+    return normalize_partition_base_name(name) in MODEM_BASE_NAMES
+
+
+def is_boot_partition(name: str) -> bool:
+    """Return True ONLY for boot / boot.img (and boot_a / boot_b), never init_boot or vendor_boot."""
+    return normalize_partition_base_name(name) == "boot"
+
+
 def align_up(size: int, alignment: int = LPMAKE_BLOCK_SIZE) -> int:
     """Round size up to the next multiple of alignment."""
     if alignment <= 1:
@@ -194,10 +252,6 @@ class PartitionInfo:
     @property
     def is_logical(self) -> bool:
         return self.partition_type == PartitionType.LOGICAL
-
-    @property
-    def is_vbmeta(self) -> bool:
-        return self.name in VBMETA_PARTITIONS
 
     @property
     def formatted_size(self) -> str:
@@ -258,7 +312,7 @@ class RomInfo:
 @dataclass
 class DeviceInfo:
     serial: str = ""
-    connection_mode: str = ""  # "fastboot" or "fastbootd"
+    connection_mode: str = ""  # "fastboot", "fastbootd", "adb", "adb_recovery", "adb_sideload", "adb_unauthorized"
     product: str = ""
     super_size_bytes: Optional[int] = None
     super_size_raw: str = ""
@@ -269,14 +323,28 @@ class DeviceInfo:
     anti: str = ""
     is_userspace: Optional[bool] = None
     raw_vars: Dict[str, str] = field(default_factory=dict)
+    transport: str = "fastboot"  # "fastboot" | "adb"
+    adb_state: str = ""  # "device" | "recovery" | "sideload" | "unauthorized" | "offline"
+    model: str = ""
+    android_version: str = ""
 
     @property
     def is_connected(self) -> bool:
         return bool(self.serial)
 
     @property
+    def is_fastboot(self) -> bool:
+        return self.is_connected and self.transport == "fastboot"
+
+    @property
+    def is_adb(self) -> bool:
+        return self.is_connected and self.transport == "adb"
+
+    @property
     def is_fastbootd(self) -> bool:
-        return self.is_userspace is True or self.connection_mode.lower() == "fastbootd"
+        return self.is_fastboot and (
+            self.is_userspace is True or self.connection_mode.lower() == "fastbootd"
+        )
 
 
 @dataclass
@@ -287,6 +355,7 @@ class SuperBuildConfig:
     metadata_size: int = DEFAULT_SUPER_METADATA_SIZE
     metadata_slots: int = DEFAULT_SUPER_METADATA_SLOTS
     cleanup_logical_images: bool = True
+    super_size_raw: Optional[str] = None
 
     @property
     def effective_group_size(self) -> int:
@@ -301,8 +370,9 @@ class ConversionConfig:
     output_dir: Path
     mode: ConversionMode = ConversionMode.HYBRID_FASTBOOTD
     selected_partitions: List[str] = field(default_factory=list)
-    disable_avb: bool = False
     patch_vendor_boot_avb: bool = False
+    skip_modem: bool = False
+    skip_boot: bool = False
     archive_format: ArchiveFormat = ArchiveFormat.NONE
     super_config: Optional[SuperBuildConfig] = None
     concurrency: int = 4
@@ -340,7 +410,6 @@ class FlashPlan:
     allowed_codenames: List[str]
     conversion_mode: ConversionMode
     flash_mode: FlashMode
-    disable_avb: bool
     steps: List[FlashStep] = field(default_factory=list)
     fastboot_exe: Optional[Path] = None
     warnings: List[str] = field(default_factory=list)

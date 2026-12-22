@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Dict, Optional
 
 from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QDragEnterEvent, QDragLeaveEvent, QDropEvent
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
@@ -24,6 +25,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from core.device_manager import DeviceStateStore
 from core.flasher import (
     DirectFlashController,
     FlashPlanError,
@@ -51,22 +53,95 @@ from ui.widgets import (
 )
 
 
+def resolve_dropped_rom_folder(dropped: Path) -> Optional[Path]:
+    """Resolve a dragged folder (or file inside a Fastboot ROM folder) to the ROM root folder."""
+    candidate = Path(dropped)
+    if candidate.is_dir():
+        # If user dropped the inner `images/` directory directly, resolve to its ROM root parent
+        if (
+            candidate.name.lower() == "images"
+            and not (candidate / "images").is_dir()
+            and any(candidate.glob("*.img"))
+        ):
+            return candidate.parent
+        return candidate
+    if candidate.is_file():
+        parent = candidate.parent
+        if (parent / "images").is_dir():
+            return parent
+        if parent.name.lower() == "images" and candidate.suffix.lower() == ".img":
+            return parent.parent
+    return None
+
+
+class RomFolderDropPanel(QFrame):
+    """Panel accepting drag-and-drop of Fastboot ROM folders with orange dashed hover state."""
+
+    folder_dropped = Signal(str)
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setProperty("panel", True)
+        self.setAcceptDrops(True)
+        self._drop_enabled: bool = True
+
+    def set_drop_enabled(self, enabled: bool) -> None:
+        self._drop_enabled = enabled
+        if not enabled:
+            set_dynamic_prop(self, "dragOver", False)
+
+    def _extract_folder(self, event: QDragEnterEvent | QDropEvent) -> Optional[Path]:
+        if not self._drop_enabled or not event.mimeData().hasUrls():
+            return None
+        for url in event.mimeData().urls():
+            if url.isLocalFile():
+                resolved = resolve_dropped_rom_folder(Path(url.toLocalFile()))
+                if resolved is not None:
+                    return resolved
+        return None
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
+        if self._extract_folder(event) is not None:
+            set_dynamic_prop(self, "dragOver", True)
+            event.acceptProposedAction()
+            return
+        event.ignore()
+
+    def dragLeaveEvent(self, event: QDragLeaveEvent) -> None:
+        set_dynamic_prop(self, "dragOver", False)
+        super().dragLeaveEvent(event)
+
+    def dropEvent(self, event: QDropEvent) -> None:
+        set_dynamic_prop(self, "dragOver", False)
+        folder = self._extract_folder(event)
+        if folder is not None:
+            self.folder_dropped.emit(str(folder))
+            event.acceptProposedAction()
+            return
+        event.ignore()
+
+
 class FlashPage(QWidget):
     """Built-in direct Fastboot flasher with strict pre-flight guards and double confirmation."""
 
     request_device_read = Signal()
+    request_reboot_to_fastboot = Signal()
 
     def __init__(
         self,
         i18n: I18nManager,
         tool_manager: ToolManager,
+        device_store: Optional[DeviceStateStore] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
         self.i18n = i18n
         self.tool_manager = tool_manager
+        self.device_store = device_store
 
-        self._device_info: Optional[DeviceInfo] = None
+        self._device_info: Optional[DeviceInfo] = (
+            device_store.device_info if device_store else None
+        )
         self._rom_dir: Optional[Path] = None
         self._plan: Optional[FlashPlan] = None
 
@@ -78,6 +153,9 @@ class FlashPage(QWidget):
         self._controller.flash_finished.connect(self._on_flash_finished)
 
         self._build_ui()
+        if self.device_store is not None:
+            self.device_store.device_changed.connect(self.set_device_info)
+            self.device_store.reading_changed.connect(self._on_device_reading_changed)
         self.retranslate()
 
     def _build_ui(self) -> None:
@@ -99,9 +177,9 @@ class FlashPage(QWidget):
         left_col = QVBoxLayout()
         left_col.setSpacing(10)
 
-        rom_panel = QFrame()
-        rom_panel.setProperty("panel", True)
-        rom_lay = QVBoxLayout(rom_panel)
+        self._rom_panel = RomFolderDropPanel()
+        self._rom_panel.folder_dropped.connect(self.load_rom_folder)
+        rom_lay = QVBoxLayout(self._rom_panel)
         rom_lay.setContentsMargins(14, 12, 14, 12)
         rom_lay.setSpacing(8)
 
@@ -112,6 +190,7 @@ class FlashPage(QWidget):
         self._rom_path_input = QLineEdit()
         self._rom_path_input.setProperty("mono", True)
         self._rom_path_input.setReadOnly(True)
+        self._rom_path_input.setAcceptDrops(False)
         self._rom_browse_btn = QPushButton()
         self._rom_browse_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._rom_browse_btn.setIcon(svg_icon("folder", T.text_primary, size=14))
@@ -130,14 +209,14 @@ class FlashPage(QWidget):
         rom_lay.addLayout(rom_row)
         rom_lay.addWidget(self._rom_summary_lbl)
         rom_lay.addWidget(self._rom_error_banner)
-        left_col.addWidget(rom_panel)
+        left_col.addWidget(self._rom_panel)
 
         # Flash Mode selector panel
         mode_panel = QFrame()
         mode_panel.setProperty("panel", True)
         mode_lay = QVBoxLayout(mode_panel)
-        mode_lay.setContentsMargins(14, 12, 14, 12)
-        mode_lay.setSpacing(8)
+        mode_lay.setContentsMargins(12, 10, 12, 10)
+        mode_lay.setSpacing(6)
 
         self._mode_title_lbl = QLabel()
         self._mode_title_lbl.setProperty("role", "sectionTitle")
@@ -147,8 +226,8 @@ class FlashPage(QWidget):
         self._update_card.setProperty("modeOption", True)
         self._update_card.setCursor(Qt.CursorShape.PointingHandCursor)
         upd_lay = QVBoxLayout(self._update_card)
-        upd_lay.setContentsMargins(12, 10, 12, 10)
-        upd_lay.setSpacing(4)
+        upd_lay.setContentsMargins(10, 7, 10, 7)
+        upd_lay.setSpacing(3)
         self._radio_update = QRadioButton()
         self._radio_update.setChecked(True)
         self._radio_update.setStyleSheet("font-weight: 600;")
@@ -163,8 +242,8 @@ class FlashPage(QWidget):
         self._clean_card.setProperty("modeOption", "danger")
         self._clean_card.setCursor(Qt.CursorShape.PointingHandCursor)
         cln_lay = QVBoxLayout(self._clean_card)
-        cln_lay.setContentsMargins(12, 10, 12, 10)
-        cln_lay.setSpacing(4)
+        cln_lay.setContentsMargins(10, 7, 10, 7)
+        cln_lay.setSpacing(3)
         self._radio_clean = QRadioButton()
         self._radio_clean.setStyleSheet(f"font-weight: 600; color: {T.danger_fg};")
         self._clean_desc_lbl = QLabel()
@@ -185,7 +264,7 @@ class FlashPage(QWidget):
         mode_lay.addWidget(self._update_card)
         mode_lay.addWidget(self._clean_card)
 
-        # Hairline divider + Direct Flash options (skip abl, skip init_boot, auto-reboot toggle)
+        # Hairline divider + Direct Flash options (skip abl, init_boot, modem/modemfirmware, boot.img, auto-reboot)
         opt_divider = QFrame()
         opt_divider.setProperty("divider", "horizontal")
         mode_lay.addWidget(opt_divider)
@@ -194,8 +273,11 @@ class FlashPage(QWidget):
         self._options_title_lbl.setProperty("role", "metaKey")
         mode_lay.addWidget(self._options_title_lbl)
 
-        skip_row = QHBoxLayout()
-        skip_row.setSpacing(16)
+        skip_grid = QGridLayout()
+        skip_grid.setContentsMargins(0, 0, 0, 0)
+        skip_grid.setHorizontalSpacing(14)
+        skip_grid.setVerticalSpacing(6)
+
         self._skip_abl_chk = QCheckBox()
         self._skip_abl_chk.setCursor(Qt.CursorShape.PointingHandCursor)
         self._skip_abl_chk.toggled.connect(self._on_flash_options_changed)
@@ -204,10 +286,21 @@ class FlashPage(QWidget):
         self._skip_init_boot_chk.setCursor(Qt.CursorShape.PointingHandCursor)
         self._skip_init_boot_chk.toggled.connect(self._on_flash_options_changed)
 
-        skip_row.addWidget(self._skip_abl_chk)
-        skip_row.addWidget(self._skip_init_boot_chk)
-        skip_row.addStretch(1)
-        mode_lay.addLayout(skip_row)
+        self._skip_modem_chk = QCheckBox()
+        self._skip_modem_chk.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._skip_modem_chk.toggled.connect(self._on_flash_options_changed)
+
+        self._skip_boot_chk = QCheckBox()
+        self._skip_boot_chk.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._skip_boot_chk.toggled.connect(self._on_flash_options_changed)
+
+        skip_grid.addWidget(self._skip_abl_chk, 0, 0)
+        skip_grid.addWidget(self._skip_init_boot_chk, 0, 1)
+        skip_grid.addWidget(self._skip_modem_chk, 1, 0)
+        skip_grid.addWidget(self._skip_boot_chk, 1, 1)
+        skip_grid.setColumnStretch(0, 1)
+        skip_grid.setColumnStretch(1, 1)
+        mode_lay.addLayout(skip_grid)
 
         self._auto_reboot_chk = QCheckBox()
         self._auto_reboot_chk.setChecked(True)
@@ -245,6 +338,23 @@ class FlashPage(QWidget):
         self._dev_empty_lbl.setProperty("role", "secondary")
         self._dev_empty_lbl.setWordWrap(True)
         dev_lay.addWidget(self._dev_empty_lbl)
+
+        self._dev_adb_box = QWidget()
+        self._dev_adb_box.setVisible(False)
+        adb_box_lay = QHBoxLayout(self._dev_adb_box)
+        adb_box_lay.setContentsMargins(0, 0, 0, 0)
+        adb_box_lay.setSpacing(10)
+        self._dev_adb_lbl = QLabel()
+        self._dev_adb_lbl.setProperty("role", "secondary")
+        self._dev_adb_lbl.setWordWrap(True)
+        self._reboot_fb_btn = QPushButton()
+        self._reboot_fb_btn.setProperty("variant", "primary")
+        self._reboot_fb_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._reboot_fb_btn.setIcon(svg_icon("flash", T.accent_on, size=13))
+        self._reboot_fb_btn.clicked.connect(self.request_reboot_to_fastboot.emit)
+        adb_box_lay.addWidget(self._dev_adb_lbl, 1)
+        adb_box_lay.addWidget(self._reboot_fb_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        dev_lay.addWidget(self._dev_adb_box)
 
         self._dev_grid_widget = QWidget()
         self._dev_grid_widget.setVisible(False)
@@ -375,8 +485,8 @@ class FlashPage(QWidget):
 
         splitter.addWidget(top_widget)
         splitter.addWidget(bottom_widget)
-        splitter.setStretchFactor(0, 52)
-        splitter.setStretchFactor(1, 48)
+        splitter.setStretchFactor(0, 58)
+        splitter.setStretchFactor(1, 42)
         root.addWidget(splitter, 1)
 
         self._on_flash_mode_changed()
@@ -396,11 +506,17 @@ class FlashPage(QWidget):
         self._options_title_lbl.setText(t("flash.options_title"))
         self._skip_abl_chk.setText(t("flash.skip_abl_chk"))
         self._skip_init_boot_chk.setText(t("flash.skip_init_boot_chk"))
+        self._skip_modem_chk.setText(t("flash.skip_modem_chk"))
+        self._skip_boot_chk.setText(t("flash.skip_boot_chk"))
         self._auto_reboot_chk.setText(t("flash.auto_reboot_chk"))
 
         self._dev_title_lbl.setText(t("flash.device_section"))
-        self._read_dev_btn.setText(t("flash.device_read_btn"))
+        is_reading = bool(self.device_store and self.device_store.is_reading)
+        self._read_dev_btn.setText(
+            t("topbar.reading_device") if is_reading else t("flash.device_read_btn")
+        )
         self._dev_empty_lbl.setText(t("flash.device_empty"))
+        self._reboot_fb_btn.setText(t("flash.reboot_to_fastboot_btn"))
         self._dev_keys["serial"].setText(t("flash.dev_serial"))
         self._dev_keys["product"].setText(t("flash.dev_product"))
         self._dev_keys["unlocked"].setText(t("flash.dev_unlocked"))
@@ -431,6 +547,22 @@ class FlashPage(QWidget):
         self._device_info = device
         self._refresh_device_view()
         self._refresh_preflight()
+
+    def sync_from_device_store(self) -> None:
+        """Ensure displayed device info mirrors the shared DeviceStateStore immediately."""
+        if self.device_store is not None:
+            self._device_info = self.device_store.device_info
+            self._on_device_reading_changed(self.device_store.is_reading)
+            self._refresh_device_view()
+            self._refresh_preflight()
+
+    def _on_device_reading_changed(self, reading: bool) -> None:
+        t = self.i18n.t
+        if not self._controller.is_running:
+            self._read_dev_btn.setEnabled(not reading)
+        self._read_dev_btn.setText(
+            t("topbar.reading_device") if reading else t("flash.device_read_btn")
+        )
 
     def load_rom_folder(self, folder_str: str) -> None:
         self._rom_dir = Path(folder_str)
@@ -469,6 +601,10 @@ class FlashPage(QWidget):
             skips.append("abl")
         if self._skip_init_boot_chk.isChecked():
             skips.append("init_boot")
+        if self._skip_modem_chk.isChecked():
+            skips.extend(["modem", "modemfirmware"])
+        if self._skip_boot_chk.isChecked():
+            skips.append("boot")
         return skips
 
     def _on_flash_options_changed(self) -> None:
@@ -519,13 +655,11 @@ class FlashPage(QWidget):
             if self._plan.conversion_mode == ConversionMode.HYBRID_FASTBOOTD
             else "MiFlash super.img"
         )
-        avb_lbl = t("common.yes") if self._plan.disable_avb else t("common.no")
         text = t(
             "flash.rom_summary",
             codename=self._plan.codename or t("common.unknown"),
             mode=mode_lbl,
             steps=len(self._plan.steps),
-            avb=avb_lbl,
         )
         if self._plan.skipped_by_option:
             text += " · " + t(
@@ -540,10 +674,28 @@ class FlashPage(QWidget):
         dev = self._device_info
         if not dev or not dev.is_connected:
             self._dev_empty_lbl.setVisible(True)
+            self._dev_adb_box.setVisible(False)
             self._dev_grid_widget.setVisible(False)
             return
 
+        if dev.is_adb:
+            self._dev_empty_lbl.setVisible(False)
+            self._dev_adb_box.setVisible(True)
+            self._dev_grid_widget.setVisible(False)
+            self._dev_adb_lbl.setText(
+                t(
+                    "flash.device_adb_notice",
+                    device=dev.product or dev.model or t("common.unknown"),
+                    serial=dev.serial,
+                )
+            )
+            self._reboot_fb_btn.setEnabled(
+                dev.adb_state not in ("unauthorized", "offline") and not self._controller.is_running
+            )
+            return
+
         self._dev_empty_lbl.setVisible(False)
+        self._dev_adb_box.setVisible(False)
         self._dev_grid_widget.setVisible(True)
         self._dev_vals["serial"].setText(dev.serial)
         self._dev_vals["product"].setText(dev.product or t("common.unknown"))
@@ -655,11 +807,14 @@ class FlashPage(QWidget):
         self._start_flash_btn.setEnabled(not running)
         self._abort_btn.setVisible(running)
         self._rom_browse_btn.setEnabled(not running)
+        self._rom_panel.set_drop_enabled(not running)
         self._read_dev_btn.setEnabled(not running)
         self._radio_update.setEnabled(not running)
         self._radio_clean.setEnabled(not running)
         self._skip_abl_chk.setEnabled(not running)
         self._skip_init_boot_chk.setEnabled(not running)
+        self._skip_modem_chk.setEnabled(not running)
+        self._skip_boot_chk.setEnabled(not running)
         self._auto_reboot_chk.setEnabled(not running)
 
     def _on_step_started(self, idx: int, total: int, phase: str, label: str) -> None:

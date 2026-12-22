@@ -169,16 +169,16 @@ def test_device_manager_parsers_and_flash_preflight(tmp_path: Path) -> None:
         mode=ConversionMode.HYBRID_FASTBOOTD,
         physical_partitions=["boot", "vbmeta"],
         logical_partitions=["system", "vendor"],
-        disable_avb=True,
     )
 
     plan = inspect_fastboot_rom_folder(tmp_path, flash_mode=FlashMode.CLEAN_WIPE_DATA)
     connected, unlocked, codename_ok = evaluate_preflight_checks(dev, plan)
     assert (connected, unlocked, codename_ok) == (True, True, True)
-    # Confirm transition step to fastbootd and erase userdata are present, and no lock command exists
+    # Confirm transition step to fastbootd and erase userdata are present, no AVB flags and no lock command
     all_cmd_strings = [" ".join(s.args).lower() for s in plan.steps]
     assert any("reboot fastboot" in c for c in all_cmd_strings)
-    assert any("--disable-verity --disable-verification flash vbmeta" in c for c in all_cmd_strings)
+    assert any("flash vbmeta " in c for c in all_cmd_strings)
+    assert not any("--disable-verity" in c or "--disable-verification" in c for c in all_cmd_strings)
     assert any("erase userdata" in c for c in all_cmd_strings)
     assert not any("oem lock" in c or "flashing lock" in c for c in all_cmd_strings)
 
@@ -204,7 +204,6 @@ def test_is_critical_partition_and_skip_error_flow(tmp_path: Path) -> None:
         allowed_codenames=["corot"],
         conversion_mode=ConversionMode.HYBRID_FASTBOOTD,
         flash_mode=FlashMode.UPDATE_KEEP_DATA,
-        disable_avb=False,
         steps=[
             FlashStep(index=1, phase="bootloader", label="Flash cust", args=["flash", "cust", "cust.img"], partition_name="cust"),
             FlashStep(index=2, phase="finalize", label="Reboot", args=["reboot"]),
@@ -256,7 +255,6 @@ def test_flash_plan_skip_abl_init_boot_and_disable_auto_reboot(tmp_path: Path) -
         mode=ConversionMode.HYBRID_FASTBOOTD,
         physical_partitions=["abl", "boot", "init_boot", "vbmeta"],
         logical_partitions=["system", "vendor"],
-        disable_avb=True,
     )
 
     plan = inspect_fastboot_rom_folder(

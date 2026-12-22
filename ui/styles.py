@@ -9,6 +9,7 @@ from ui.theme import TOKENS as T
 def build_stylesheet() -> str:
     """Build the complete application QSS exclusively from semantic theme tokens."""
     check_svg = get_resource_path("ui", "assets", "check.svg").as_posix()
+    minus_svg = get_resource_path("ui", "assets", "minus.svg").as_posix()
     chevron_svg = get_resource_path("ui", "assets", "chevron_down.svg").as_posix()
     return f"""
 /* ==== Global Base ==== */
@@ -134,6 +135,11 @@ QFrame[panel="true"] {{
     background-color: {T.panel_bg};
     border: 1px solid {T.border};
     border-radius: {T.radius_lg}px;
+}}
+
+QFrame[panel="true"][dragOver="true"] {{
+    background-color: {T.accent_soft_bg};
+    border: 2px dashed {T.accent};
 }}
 
 QFrame[recessed="true"] {{
@@ -398,6 +404,15 @@ QLineEdit[mono="true"] {{
     font-size: 12px;
 }}
 
+QLineEdit[invalid="true"] {{
+    border: 1px solid {T.danger_fg};
+    background-color: #211518;
+}}
+
+QLineEdit[invalid="true"]:hover, QLineEdit[invalid="true"]:focus {{
+    border: 1px solid {T.danger_fg};
+}}
+
 QComboBox::drop-down {{
     border: none;
     width: 26px;
@@ -440,6 +455,12 @@ QCheckBox::indicator:checked {{
     background-color: {T.accent};
     border-color: {T.accent};
     image: url("{check_svg}");
+}}
+
+QCheckBox::indicator:indeterminate {{
+    background-color: {T.accent};
+    border-color: {T.accent};
+    image: url("{minus_svg}");
 }}
 
 QRadioButton::indicator {{

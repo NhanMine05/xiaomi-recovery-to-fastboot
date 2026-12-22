@@ -24,6 +24,7 @@ from core.config_store import (
     DEFAULT_PAYLOAD_DUMPER_API_URL,
     DEFAULT_PLATFORM_TOOLS_URL,
 )
+from core.log_sanitizer import decode_subprocess_bytes
 from core.models import ToolStatus, get_bin_dir, get_subprocess_creation_flags
 
 
@@ -70,12 +71,12 @@ def _probe_binary_version(exe: Path, args: List[str]) -> str:
         proc = subprocess.run(
             [str(exe), *args],
             capture_output=True,
-            text=True,
             timeout=3,
             creationflags=get_subprocess_creation_flags(),
-            errors="replace",
         )
-        combined = (proc.stdout + "\n" + proc.stderr).strip()
+        stdout_txt = decode_subprocess_bytes(proc.stdout or b"")
+        stderr_txt = decode_subprocess_bytes(proc.stderr or b"")
+        combined = (stdout_txt + "\n" + stderr_txt).strip()
         for line in combined.splitlines():
             clean = line.strip()
             if not clean:
@@ -150,6 +151,15 @@ class ToolManager:
         sys_fb = shutil.which("fastboot")
         if sys_fb:
             return Path(sys_fb)
+        return None
+
+    def resolve_adb_exe(self) -> Optional[Path]:
+        pt_dir, _, _ = self.resolve_platform_tools_dir()
+        if pt_dir and (pt_dir / "adb.exe").is_file():
+            return pt_dir / "adb.exe"
+        sys_adb = shutil.which("adb")
+        if sys_adb:
+            return Path(sys_adb)
         return None
 
     def resolve_lpmake(self) -> Tuple[Optional[Path], bool]:

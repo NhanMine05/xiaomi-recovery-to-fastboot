@@ -21,8 +21,11 @@ from core.vendor_boot_patcher import (
     _pad_to,
     compress_lz4_legacy,
     decompress_lz4_legacy,
+    diff_vendor_boot_images,
+    inspect_vendor_boot_image,
     patch_fstab_disable_avb,
     patch_vendor_boot_image,
+    verify_vendor_boot_image,
 )
 
 
@@ -270,3 +273,51 @@ def test_patch_vendor_boot_rejects_non_vndrboot_file(tmp_path: Path) -> None:
     bad.write_bytes(b"ANDROID!" + b"\x00" * 4096)
     with pytest.raises(VendorBootPatchError, match="VNDRBOOT"):
         patch_vendor_boot_image(bad)
+
+
+def test_vendor_boot_inspect_verify_and_diff_workflows(tmp_path: Path) -> None:
+    stock_fstab = (
+        "system /system erofs ro wait,slotselect,avb=vbmeta_system,logical,first_stage_mount\n"
+        "vendor /vendor erofs ro wait,slotselect,avb=vbmeta_vendor,logical,first_stage_mount\n"
+        "/dev/block/by-name/userdata /data f2fs noatime latemount,wait,fileencryption=aes-256-xts:v2\n"
+    )
+    # Build two synthetic v4 images with realistic .ko vermagic strings
+    img_cn = _build_synthetic_vendor_boot_v4(stock_fstab, compression="lz4_legacy")
+    # Inject a distinct vermagic inside dummy.ko for CN vs Global mismatch test
+    stock_path = tmp_path / "vendor_boot_stock.img"
+    patched_path = tmp_path / "vendor_boot_noavb.img"
+    stock_path.write_bytes(img_cn)
+
+    ins = inspect_vendor_boot_image(stock_path)
+    assert ins.version == 4
+    assert ins.page_size == 4096
+    assert ins.dtb_fdt_count == 1
+    assert ins.total_avb_flags == 2
+    assert ins.has_any_encryption is True
+    assert ins.avb is not None and ins.avb.all_hashes_valid is True
+
+    # Before patching, verify must fail because 2 AVB flags remain
+    ver_before = verify_vendor_boot_image(stock_path)
+    assert ver_before.ok is False
+    assert ver_before.remaining_avb_flags == 2
+
+    # Patch with auto_verify=True
+    patch_res = patch_vendor_boot_image(stock_path, patched_path, lz4_level=12, auto_verify=True)
+    assert patch_res.flags_removed == 2
+    assert patch_res.verify_result is not None
+    assert patch_res.verify_result.ok is True
+    assert patch_res.verify_result.remaining_avb_flags == 0
+    assert patch_res.verify_result.encryption_present is True
+    assert patch_res.verify_result.avb_hash_valid is True
+
+    # Diff stock vs patched: vermagic, DTB, bootconfig, and .ko match; only fstab changed
+    diff_res = diff_vendor_boot_images(stock_path, patched_path)
+    assert diff_res.vermagic_match is True
+    assert diff_res.dtb_match is True
+    assert diff_res.bootconfig_match is True
+    assert diff_res.ko_changed_count == 0
+    assert diff_res.ko_identical_count == 1
+    assert diff_res.non_ko_changed == ["first_stage_ramdisk/fstab.qcom"]
+    assert "first_stage_ramdisk/fstab.qcom" in diff_res.text_diffs
+    assert "-system /system" in diff_res.text_diffs["first_stage_ramdisk/fstab.qcom"]
+    assert "+system /system" in diff_res.text_diffs["first_stage_ramdisk/fstab.qcom"]

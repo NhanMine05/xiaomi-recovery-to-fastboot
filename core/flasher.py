@@ -10,6 +10,7 @@ from typing import List, Optional, Tuple
 from PySide6.QtCore import QObject, QProcess, QTimer, Signal
 
 from core.device_manager import list_fastboot_devices
+from core.log_sanitizer import IncrementalLineDecoder
 from core.models import (
     ConversionMode,
     DEFAULT_LOGICAL_PARTITIONS,
@@ -17,7 +18,8 @@ from core.models import (
     FlashMode,
     FlashPlan,
     FlashStep,
-    VBMETA_PARTITIONS,
+    SlotTarget,
+    normalize_partition_base_name,
 )
 from core.script_generator import (
     FORBIDDEN_LOCK_PATTERNS,
@@ -112,7 +114,6 @@ def inspect_fastboot_rom_folder(
     warnings: List[str] = []
     codename = ""
     allowed_codenames: List[str] = []
-    disable_avb = False
     mode = ConversionMode.HYBRID_FASTBOOTD
     physical_parts: List[str] = []
     logical_parts: List[str] = []
@@ -133,7 +134,7 @@ def inspect_fastboot_rom_folder(
                 if mode_val == ConversionMode.MIFLASH_SUPER.value
                 else ConversionMode.HYBRID_FASTBOOTD
             )
-            disable_avb = bool(data.get("disable_avb", False))
+            # Legacy "disable_avb" key in older rom_manifest.json files is intentionally ignored.
             physical_parts = [
                 str(p)
                 for p in data.get("physical_partitions", [])
@@ -157,8 +158,6 @@ def inspect_fastboot_rom_folder(
             if not allowed_codenames:
                 allowed_codenames = _parse_codenames_from_bat(bat_text)
                 codename = allowed_codenames[0] if allowed_codenames else ""
-            if "--disable-verity" in bat_text.lower():
-                disable_avb = True
 
         img_stems = sorted([p.stem for p in images_dir.glob("*.img")])
         if not img_stems:
@@ -181,15 +180,11 @@ def inspect_fastboot_rom_folder(
 
     steps: List[FlashStep] = []
     idx = 0
-    skip_set = {p.strip().lower() for p in (skip_partitions or []) if p and p.strip()}
+    skip_set = {normalize_partition_base_name(p) for p in (skip_partitions or []) if p and p.strip()}
     skipped_by_option: List[str] = []
 
     def _base_part_name(name: str) -> str:
-        low = name.strip().lower()
-        for suf in ("_a", "_b", "_ab"):
-            if low.endswith(suf):
-                return low[: -len(suf)]
-        return low
+        return normalize_partition_base_name(name)
 
     def _add_step(
         phase: str,
@@ -227,10 +222,7 @@ def inspect_fastboot_rom_folder(
         img_file = images_dir / f"{part}.img"
         if not img_file.is_file():
             continue
-        cmd_args: List[str] = []
-        if disable_avb and part in VBMETA_PARTITIONS:
-            cmd_args.extend(["--disable-verity", "--disable-verification"])
-        cmd_args.extend(["flash", part, str(img_file)])
+        cmd_args = ["flash", part, str(img_file)]
         _add_step("bootloader", f"Flash {part}", cmd_args, partition_name=part)
 
     # Phase 2: super.img OR fastbootd logical partitions
@@ -297,7 +289,6 @@ def inspect_fastboot_rom_folder(
         allowed_codenames=allowed_codenames,
         conversion_mode=mode,
         flash_mode=flash_mode,
-        disable_avb=disable_avb,
         steps=steps,
         fastboot_exe=fastboot_exe,
         warnings=warnings,
@@ -310,9 +301,9 @@ def evaluate_preflight_checks(
     device: Optional[DeviceInfo],
     plan: Optional[FlashPlan],
 ) -> Tuple[bool, bool, bool]:
-    """Return (device_connected, bootloader_unlocked, codename_matches)."""
-    connected = bool(device and device.is_connected)
-    unlocked = bool(device and device.unlocked is True)
+    """Return (device_connected_in_fastboot, bootloader_unlocked, codename_matches)."""
+    connected = bool(device and device.is_fastboot)
+    unlocked = bool(device and device.is_fastboot and device.unlocked is True)
 
     codename_ok = False
     if connected and device and plan:
@@ -351,6 +342,7 @@ class DirectFlashController(QObject):
         self._awaiting_decision: bool = False
         self._current_step_lines: List[str] = []
         self._skipped_steps: List[str] = []
+        self._line_decoder = IncrementalLineDecoder(filter_unknown_command=True)
         self._process: Optional[QProcess] = None
         self._wait_timer = QTimer(self)
         self._wait_timer.setInterval(self.FASTBOOTD_POLL_INTERVAL_MS)
@@ -470,6 +462,7 @@ class DirectFlashController(QObject):
 
         step = self._plan.steps[self._step_cursor]
         self._current_step_lines = []
+        self._line_decoder = IncrementalLineDecoder(filter_unknown_command=True)
         full_args: List[str] = []
         if self._serial:
             full_args.extend(["-s", self._serial])
@@ -491,14 +484,8 @@ class DirectFlashController(QObject):
         self._process = proc
         proc.start(str(self._fastboot_exe), full_args)
 
-    def _on_proc_output(self) -> None:
-        if not self._process:
-            return
-        raw = bytes(self._process.readAllStandardOutput()).decode("utf-8", errors="replace")
-        for line in raw.splitlines():
-            clean = line.strip()
-            if not clean:
-                continue
+    def _emit_sanitized_lines(self, lines: List[str]) -> None:
+        for clean in lines:
             self._current_step_lines.append(clean)
             if len(self._current_step_lines) > 25:
                 self._current_step_lines = self._current_step_lines[-25:]
@@ -511,6 +498,12 @@ class DirectFlashController(QObject):
                 self.log_message.emit("WARN", clean)
             else:
                 self.log_message.emit("INFO", clean)
+
+    def _on_proc_output(self) -> None:
+        if not self._process:
+            return
+        raw_bytes = bytes(self._process.readAllStandardOutput())
+        self._emit_sanitized_lines(self._line_decoder.feed(raw_bytes))
 
     def _on_proc_error(self, error: QProcess.ProcessError) -> None:
         if self._aborted or not self._running or not self._plan:
@@ -527,6 +520,13 @@ class DirectFlashController(QObject):
             return
         if self._awaiting_decision:
             return
+
+        # Drain any remaining buffered stdout/stderr bytes before evaluating exit status
+        if self._process:
+            tail = bytes(self._process.readAllStandardOutput())
+            if tail:
+                self._emit_sanitized_lines(self._line_decoder.feed(tail))
+        self._emit_sanitized_lines(self._line_decoder.flush())
 
         step = self._plan.steps[self._step_cursor]
         if exit_status != QProcess.ExitStatus.NormalExit or exit_code != 0:
@@ -603,3 +603,260 @@ class DirectFlashController(QObject):
             )
             self.log_message.emit("ERROR", msg)
             self.flash_finished.emit(False, msg)
+
+
+# ================= QUICK SINGLE .IMG FLASHER =================
+QUICK_FLASH_PARTITIONS: Tuple[str, ...] = (
+    "boot",
+    "init_boot",
+    "vendor_boot",
+    "recovery",
+    "dtbo",
+    "vbmeta",
+    "vbmeta_system",
+    "vbmeta_vendor",
+    "super",
+    "system",
+    "system_ext",
+    "product",
+    "vendor",
+    "odm",
+    "modem",
+    "modemfirmware",
+    "dsp",
+    "abl",
+    "cust",
+    "misc",
+    "userdata",
+)
+
+PARTITION_NAME_RE = re.compile(r"^[a-zA-Z0-9_\-]+$")
+
+
+def guess_partition_from_filename(img_path: Path) -> str:
+    """Heuristically guess the target fastboot partition from a `.img` filename."""
+    stem = Path(img_path).stem.strip().lower()
+    if not stem:
+        return "boot"
+
+    # Strip trailing slot suffix (_a, _b, _ab) for exact match check
+    base = normalize_partition_base_name(stem)
+    if base in QUICK_FLASH_PARTITIONS:
+        return base
+
+    # Order longest/most-specific names first so vendor_boot & init_boot win over boot
+    ordered_hints = (
+        "vendor_kernel_boot",
+        "vendor_boot",
+        "init_boot",
+        "vbmeta_system",
+        "vbmeta_vendor",
+        "modemfirmware",
+        "system_ext",
+        "system_dlkm",
+        "vendor_dlkm",
+        "odm_dlkm",
+        "recovery",
+        "vbmeta",
+        "super",
+        "dtbo",
+        "modem",
+        "system",
+        "vendor",
+        "product",
+        "boot",
+        "odm",
+        "dsp",
+        "abl",
+        "cust",
+    )
+    for hint in ordered_hints:
+        if hint in stem:
+            return hint
+
+    # Common recovery image branding keywords
+    if any(tok in stem for tok in ("twrp", "orangefox", "ofox", "pbrp", "shrp")):
+        return "recovery"
+    if any(tok in stem for tok in ("magisk", "kernelsu", "ksu", "apatch")):
+        return "init_boot"
+
+    return ""
+
+
+def build_quick_flash_commands(
+    partition: str,
+    img_path: Path,
+    slot_target: SlotTarget = SlotTarget.DEFAULT,
+    auto_reboot: bool = False,
+    serial: str = "",
+) -> List[Tuple[str, List[str]]]:
+    """Validate inputs and construct fastboot command tuples [(label, args), ...] for quick .img flash."""
+    part = partition.strip()
+    if not part or not PARTITION_NAME_RE.match(part):
+        raise FlashPlanError(
+            f"Invalid target partition name '{part}'. Use letters, digits, '_' or '-' only."
+        )
+
+    img_path = Path(img_path)
+    if not img_path.is_file():
+        raise FlashPlanError(f"Image file not found: {img_path}")
+
+    # Strip explicit _a/_b if user chose an explicit slot target to avoid double suffix (boot_a_a)
+    clean_base = part
+    if slot_target in (SlotTarget.SLOT_A, SlotTarget.SLOT_B, SlotTarget.BOTH):
+        for suf in ("_a", "_b"):
+            if clean_base.lower().endswith(suf):
+                clean_base = clean_base[:-2]
+                break
+
+    targets: List[str]
+    if slot_target == SlotTarget.SLOT_A:
+        targets = [f"{clean_base}_a"]
+    elif slot_target == SlotTarget.SLOT_B:
+        targets = [f"{clean_base}_b"]
+    elif slot_target == SlotTarget.BOTH:
+        targets = [f"{clean_base}_a", f"{clean_base}_b"]
+    else:
+        targets = [part]
+
+    prefix = ["-s", serial] if serial else []
+    commands: List[Tuple[str, List[str]]] = []
+    for target_part in targets:
+        args = [*prefix, "flash", target_part, str(img_path)]
+        joined = " ".join(args).lower()
+        for forbidden in FORBIDDEN_LOCK_PATTERNS:
+            if forbidden in joined:
+                raise FlashPlanError(f"Blocked forbidden command: {joined}")
+        commands.append((f"Flash {target_part}", args))
+
+    if auto_reboot:
+        commands.append(("Reboot system", [*prefix, "reboot"]))
+
+    return commands
+
+
+class QuickImageFlashController(QObject):
+    """Sequential QProcess runner for quick single/dual-slot `.img` flashing with sanitized logs."""
+
+    step_started = Signal(int, int, str)  # current_idx (1-based), total, label
+    log_message = Signal(str, str)  # level, message
+    finished_result = Signal(bool, str)  # ok, summary
+
+    def __init__(self, parent: Optional[QObject] = None) -> None:
+        super().__init__(parent)
+        self._fastboot_exe: Optional[Path] = None
+        self._commands: List[Tuple[str, List[str]]] = []
+        self._cursor: int = 0
+        self._running: bool = False
+        self._aborted: bool = False
+        self._process: Optional[QProcess] = None
+        self._line_decoder = IncrementalLineDecoder(filter_unknown_command=True)
+
+    @property
+    def is_running(self) -> bool:
+        return self._running
+
+    def start_flash(
+        self,
+        fastboot_exe: Path,
+        commands: List[Tuple[str, List[str]]],
+    ) -> None:
+        if self._running:
+            return
+        if not fastboot_exe or not fastboot_exe.is_file():
+            self.finished_result.emit(False, "fastboot.exe not found.")
+            return
+        if not commands:
+            self.finished_result.emit(False, "No flash commands queued.")
+            return
+
+        self._fastboot_exe = fastboot_exe
+        self._commands = list(commands)
+        self._cursor = 0
+        self._running = True
+        self._aborted = False
+        self._run_next()
+
+    def abort(self) -> None:
+        if not self._running:
+            return
+        self._aborted = True
+        if self._process and self._process.state() != QProcess.ProcessState.NotRunning:
+            self._process.kill()
+            self._process.waitForFinished(2000)
+        self._running = False
+        self.log_message.emit("WARN", "Quick image flash aborted by user.")
+        self.finished_result.emit(False, "Aborted by user.")
+
+    def _run_next(self) -> None:
+        if self._aborted or not self._fastboot_exe:
+            return
+        total = len(self._commands)
+        if self._cursor >= total:
+            self._running = False
+            msg = "Quick image flash completed successfully."
+            self.log_message.emit("OK", msg)
+            self.finished_result.emit(True, msg)
+            return
+
+        label, args = self._commands[self._cursor]
+        self._line_decoder = IncrementalLineDecoder(filter_unknown_command=True)
+        self.step_started.emit(self._cursor + 1, total, label)
+        self.log_message.emit(
+            "CMD",
+            f"fastboot {' '.join(f'\"{a}\"' if ' ' in a else a for a in args)}",
+        )
+
+        proc = QProcess(self)
+        proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        proc.readyReadStandardOutput.connect(self._on_output)
+        proc.finished.connect(self._on_finished)
+        proc.errorOccurred.connect(self._on_error)
+        self._process = proc
+        proc.start(str(self._fastboot_exe), args)
+
+    def _emit_lines(self, lines: List[str]) -> None:
+        for clean in lines:
+            low = clean.lower()
+            if "failed" in low or "error" in low:
+                self.log_message.emit("ERROR", clean)
+            elif "okay" in low or "finished." in low:
+                self.log_message.emit("OK", clean)
+            elif "waiting for" in low:
+                self.log_message.emit("WARN", clean)
+            else:
+                self.log_message.emit("INFO", clean)
+
+    def _on_output(self) -> None:
+        if not self._process:
+            return
+        raw = bytes(self._process.readAllStandardOutput())
+        self._emit_lines(self._line_decoder.feed(raw))
+
+    def _on_error(self, error: QProcess.ProcessError) -> None:
+        if self._aborted or not self._running:
+            return
+        self._running = False
+        msg = f"Failed to start fastboot process ({error.name})."
+        self.log_message.emit("ERROR", msg)
+        self.finished_result.emit(False, msg)
+
+    def _on_finished(self, exit_code: int, exit_status: QProcess.ExitStatus) -> None:
+        if self._aborted or not self._running:
+            return
+        if self._process:
+            tail = bytes(self._process.readAllStandardOutput())
+            if tail:
+                self._emit_lines(self._line_decoder.feed(tail))
+        self._emit_lines(self._line_decoder.flush())
+
+        label, _ = self._commands[self._cursor]
+        if exit_status != QProcess.ExitStatus.NormalExit or exit_code != 0:
+            self._running = False
+            msg = f"{label} failed with exit code {exit_code}."
+            self.log_message.emit("ERROR", msg)
+            self.finished_result.emit(False, msg)
+            return
+
+        self._cursor += 1
+        self._run_next()

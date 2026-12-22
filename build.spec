@@ -10,8 +10,17 @@ datas = [
     (str(project_root / "locales" / "vi.json"), "locales"),
     (str(project_root / "locales" / "en.json"), "locales"),
     (str(project_root / "ui" / "assets" / "check.svg"), "ui/assets"),
+    (str(project_root / "ui" / "assets" / "minus.svg"), "ui/assets"),
     (str(project_root / "ui" / "assets" / "chevron_down.svg"), "ui/assets"),
 ]
+
+# Bundle local Qualcomm / MediaTek / Google USB driver packages from ./drivers/ if present
+drivers_dir = project_root / "drivers"
+if drivers_dir.is_dir():
+    for drv_file in drivers_dir.rglob("*"):
+        if drv_file.is_file():
+            rel_parent = drv_file.parent.relative_to(project_root).as_posix()
+            datas.append((str(drv_file), rel_parent))
 
 a = Analysis(
     ["main.py"],

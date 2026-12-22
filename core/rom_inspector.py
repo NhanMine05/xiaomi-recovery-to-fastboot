@@ -11,6 +11,7 @@ from typing import Dict, List, Optional, Tuple
 
 from PySide6.QtCore import QThread, Signal
 
+from core.log_sanitizer import decode_subprocess_bytes
 from core.models import (
     DEFAULT_LOGICAL_PARTITIONS,
     DynamicPartitionInfo,
@@ -336,11 +337,9 @@ def inspect_rom_zip(
             cmd,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
-            text=True,
-            errors="replace",
             creationflags=get_subprocess_creation_flags(),
         )
-        output_chunks: List[str] = []
+        output_chunks: List[bytes] = []
         assert proc.stdout is not None
         while True:
             if cancel_event and cancel_event.is_set():
@@ -350,13 +349,13 @@ def inspect_rom_zip(
                 except subprocess.TimeoutExpired:
                     proc.kill()
                 raise RomInspectionError("Inspection cancelled.")
-            line = proc.stdout.readline()
-            if not line and proc.poll() is not None:
+            chunk = proc.stdout.read(4096)
+            if not chunk and proc.poll() is not None:
                 break
-            if line:
-                output_chunks.append(line)
+            if chunk:
+                output_chunks.append(chunk)
         rc = proc.wait()
-        combined_output = "".join(output_chunks)
+        combined_output = decode_subprocess_bytes(b"".join(output_chunks))
     except RomInspectionError:
         raise
     except OSError as exc:

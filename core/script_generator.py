@@ -12,7 +12,7 @@ import json
 from pathlib import Path
 from typing import Dict, Iterable, List, Sequence
 
-from core.models import ConversionMode, VBMETA_PARTITIONS
+from core.models import ConversionMode
 
 
 FORBIDDEN_LOCK_PATTERNS = (
@@ -66,16 +66,8 @@ def order_logical_partitions(names: Iterable[str]) -> List[str]:
     return known + other
 
 
-def _format_flash_command(partition_name: str, image_filename: str, disable_avb: bool) -> str:
-    base_name = partition_name
-    for suffix in ("_a", "_b"):
-        if base_name.endswith(suffix):
-            base_name = base_name[:-2]
-            break
-    avb_flags = ""
-    if disable_avb and base_name in VBMETA_PARTITIONS:
-        avb_flags = "--disable-verity --disable-verification "
-    return f'"%FASTBOOT%" {avb_flags}flash {partition_name} "%IMAGES_DIR%\\{image_filename}"'
+def _format_flash_command(partition_name: str, image_filename: str) -> str:
+    return f'"%FASTBOOT%" flash {partition_name} "%IMAGES_DIR%\\{image_filename}"'
 
 
 def _append_recoverable_step(
@@ -115,7 +107,6 @@ def generate_flash_script(
     physical_partitions: Sequence[str],
     logical_partitions: Sequence[str],
     wipe_data: bool,
-    disable_avb: bool = False,
     rom_version: str = "",
 ) -> str:
     """Build a complete, safe Windows .bat script for Hybrid (fastbootd) or MiFlash (super.img)."""
@@ -146,7 +137,6 @@ def generate_flash_script(
         f"echo   ROM Version   : {rom_version or 'N/A'}",
         f"echo   Flash Mode    : {script_title}",
         f"echo   Package Type  : {mode_label}",
-        f"echo   Disable AVB   : {'YES (--disable-verity --disable-verification)' if disable_avb else 'NO'}",
         "echo   Safety Policy : Bootloader relock is permanently disabled.",
         "echo ============================================================================",
         "echo.",
@@ -202,7 +192,7 @@ def generate_flash_script(
                 lines,
                 step_counter,
                 part,
-                _format_flash_command(part, f"{part}.img", disable_avb),
+                _format_flash_command(part, f"{part}.img"),
             )
 
         lines.extend(
@@ -226,7 +216,7 @@ def generate_flash_script(
                 lines,
                 step_counter,
                 f"{part}_a",
-                _format_flash_command(f"{part}_a", f"{part}.img", disable_avb),
+                _format_flash_command(f"{part}_a", f"{part}.img"),
             )
     else:
         lines.append("echo [2/4] Bootloader: Flashing physical, firmware, and boot partitions...")
@@ -237,7 +227,7 @@ def generate_flash_script(
                 lines,
                 step_counter,
                 part,
-                _format_flash_command(part, f"{part}.img", disable_avb),
+                _format_flash_command(part, f"{part}.img"),
             )
 
         lines.extend(
@@ -347,7 +337,6 @@ def write_conversion_scripts(
     mode: ConversionMode,
     physical_partitions: Sequence[str],
     logical_partitions: Sequence[str],
-    disable_avb: bool = False,
     rom_version: str = "",
     android_version: str = "",
 ) -> Dict[str, Path]:
@@ -361,7 +350,6 @@ def write_conversion_scripts(
         physical_partitions=physical_partitions,
         logical_partitions=logical_partitions,
         wipe_data=True,
-        disable_avb=disable_avb,
         rom_version=rom_version,
     )
     flash_keep_content = generate_flash_script(
@@ -371,7 +359,6 @@ def write_conversion_scripts(
         physical_partitions=physical_partitions,
         logical_partitions=logical_partitions,
         wipe_data=False,
-        disable_avb=disable_avb,
         rom_version=rom_version,
     )
 
@@ -389,7 +376,6 @@ def write_conversion_scripts(
         "rom_version": rom_version,
         "android_version": android_version,
         "conversion_mode": mode.value,
-        "disable_avb": disable_avb,
         "physical_partitions": order_physical_partitions(physical_partitions),
         "logical_partitions": order_logical_partitions(logical_partitions),
         "has_super_img": mode == ConversionMode.MIFLASH_SUPER,

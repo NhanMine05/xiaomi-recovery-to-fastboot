@@ -41,6 +41,7 @@ from core.converter import (
     estimate_required_disk_bytes,
     validate_super_partition_budget,
 )
+from core.device_manager import DeviceStateStore
 from core.i18n import I18nManager
 from core.models import (
     ArchiveFormat,
@@ -54,14 +55,15 @@ from core.models import (
     SuperBuildConfig,
     format_bytes,
     parse_size_bytes,
+    parse_strict_super_size,
 )
 from core.rom_inspector import RomInspectorWorker
 from core.tool_manager import ToolManager
-from core.vendor_boot_patcher import VendorBootPatchResult, VendorBootPatchWorker
 from ui.icons import svg_icon, svg_pixmap
 from ui.theme import TOKENS as T
 from ui.widgets import (
     AlertBanner,
+    CheckableHeaderView,
     LogConsole,
     PartitionStorageBar,
     PipelineStepper,
@@ -84,24 +86,30 @@ class ConvertPage(QWidget):
         i18n: I18nManager,
         config_store: ConfigStore,
         tool_manager: ToolManager,
+        device_store: Optional[DeviceStateStore] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
         self.i18n = i18n
         self.config_store = config_store
         self.tool_manager = tool_manager
+        self.device_store = device_store
 
         self._rom_info: Optional[RomInfo] = None
-        self._device_info: Optional[DeviceInfo] = None
+        self._device_info: Optional[DeviceInfo] = (
+            device_store.device_info if device_store else None
+        )
         self._inspect_worker: Optional[RomInspectorWorker] = None
         self._convert_worker: Optional[ConversionWorker] = None
-        self._vb_patch_worker: Optional[VendorBootPatchWorker] = None
         self._filter_mode: str = "all"  # "all" | "logical" | "physical"
         self._selection_map: Dict[str, bool] = {}
         self._last_output_dir: str = ""
         self._populating_table: bool = False
+        self._super_size_error_key: str = ""
 
         self._build_ui()
+        if self.device_store is not None:
+            self.device_store.device_changed.connect(self.set_device_info)
         self.retranslate()
 
     def _build_ui(self) -> None:
@@ -192,20 +200,11 @@ class ConvertPage(QWidget):
         parts_lay.setContentsMargins(14, 12, 14, 12)
         parts_lay.setSpacing(8)
 
-        # Header + quick select buttons
+        # Header + quick select logical button
         parts_hdr = QHBoxLayout()
         parts_hdr.setSpacing(8)
         self._parts_title_lbl = QLabel()
         self._parts_title_lbl.setProperty("role", "sectionTitle")
-        self._sel_all_btn = QPushButton()
-        self._sel_all_btn.setProperty("variant", "subtle")
-        self._sel_all_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._sel_all_btn.clicked.connect(self._select_all_partitions)
-
-        self._sel_none_btn = QPushButton()
-        self._sel_none_btn.setProperty("variant", "subtle")
-        self._sel_none_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._sel_none_btn.clicked.connect(self._select_no_partitions)
 
         self._sel_logical_btn = QPushButton()
         self._sel_logical_btn.setProperty("variant", "subtle")
@@ -213,9 +212,7 @@ class ConvertPage(QWidget):
         self._sel_logical_btn.clicked.connect(self._select_logical_only)
 
         parts_hdr.addWidget(self._parts_title_lbl, 1)
-        parts_hdr.addWidget(self._sel_all_btn)
         parts_hdr.addWidget(self._sel_logical_btn)
-        parts_hdr.addWidget(self._sel_none_btn)
         parts_lay.addLayout(parts_hdr)
 
         # Filter & Search toolbar
@@ -254,18 +251,36 @@ class ConvertPage(QWidget):
         self._storage_bar = PartitionStorageBar()
         self._storage_summary_lbl = QLabel()
         self._storage_summary_lbl.setProperty("role", "monoMuted")
+        self._storage_summary_lbl.setWordWrap(True)
         self._super_budget_lbl = QLabel()
         self._super_budget_lbl.setProperty("role", "monoMuted")
         self._super_budget_lbl.setVisible(False)
 
+        self._sel_all_btn = QPushButton()
+        self._sel_all_btn.setProperty("variant", "subtle")
+        self._sel_all_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._sel_all_btn.clicked.connect(self._select_all_partitions)
+
+        self._sel_none_btn = QPushButton()
+        self._sel_none_btn.setProperty("variant", "subtle")
+        self._sel_none_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._sel_none_btn.clicked.connect(self._select_no_partitions)
+
+        summary_col = QVBoxLayout()
+        summary_col.setContentsMargins(0, 0, 0, 0)
+        summary_col.setSpacing(2)
+        summary_col.addWidget(self._storage_summary_lbl)
+        summary_col.addWidget(self._super_budget_lbl)
+
         bar_meta_row = QHBoxLayout()
-        bar_meta_row.setSpacing(8)
-        bar_meta_row.addWidget(self._storage_summary_lbl, 1)
-        bar_meta_row.addWidget(self._super_budget_lbl)
+        bar_meta_row.setSpacing(6)
+        bar_meta_row.addLayout(summary_col, 1)
+        bar_meta_row.addWidget(self._sel_all_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        bar_meta_row.addWidget(self._sel_none_btn, 0, Qt.AlignmentFlag.AlignVCenter)
         parts_lay.addWidget(self._storage_bar)
         parts_lay.addLayout(bar_meta_row)
 
-        # Partition QTableWidget
+        # Partition QTableWidget with master tri-state header checkbox in column 0
         self._table = QTableWidget(0, 4)
         self._table.setAlternatingRowColors(True)
         self._table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
@@ -275,13 +290,16 @@ class ConvertPage(QWidget):
         self._table.setShowGrid(False)
         self._table.itemChanged.connect(self._on_table_item_changed)
 
-        hdr = self._table.horizontalHeader()
-        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
-        self._table.setColumnWidth(0, 46)
-        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
+        self._header_view = CheckableHeaderView(0, self._table)
+        self._header_view.toggled_all.connect(self._on_header_toggle_all)
+        self._table.setHorizontalHeader(self._header_view)
+
+        self._header_view.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+        self._table.setColumnWidth(0, 78)
+        self._header_view.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        self._header_view.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
         self._table.setColumnWidth(2, 146)
-        hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
+        self._header_view.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
         self._table.setColumnWidth(3, 98)
 
         parts_lay.addWidget(self._table, 1)
@@ -307,8 +325,8 @@ class ConvertPage(QWidget):
         mode_panel = QFrame()
         mode_panel.setProperty("panel", True)
         mode_lay = QVBoxLayout(mode_panel)
-        mode_lay.setContentsMargins(14, 12, 14, 12)
-        mode_lay.setSpacing(8)
+        mode_lay.setContentsMargins(12, 10, 12, 10)
+        mode_lay.setSpacing(6)
 
         self._mode_section_lbl = QLabel()
         self._mode_section_lbl.setProperty("role", "sectionTitle")
@@ -319,8 +337,8 @@ class ConvertPage(QWidget):
         self._hybrid_card.setProperty("modeOption", True)
         self._hybrid_card.setCursor(Qt.CursorShape.PointingHandCursor)
         hyb_lay = QVBoxLayout(self._hybrid_card)
-        hyb_lay.setContentsMargins(12, 10, 12, 10)
-        hyb_lay.setSpacing(4)
+        hyb_lay.setContentsMargins(10, 7, 10, 7)
+        hyb_lay.setSpacing(3)
         hyb_top = QHBoxLayout()
         self._radio_hybrid = QRadioButton()
         self._radio_hybrid.setChecked(True)
@@ -340,8 +358,8 @@ class ConvertPage(QWidget):
         self._super_card.setProperty("modeOption", True)
         self._super_card.setCursor(Qt.CursorShape.PointingHandCursor)
         sup_lay = QVBoxLayout(self._super_card)
-        sup_lay.setContentsMargins(12, 10, 12, 10)
-        sup_lay.setSpacing(4)
+        sup_lay.setContentsMargins(10, 7, 10, 7)
+        sup_lay.setSpacing(3)
         sup_top = QHBoxLayout()
         self._radio_super = QRadioButton()
         self._radio_super.setStyleSheet("font-weight: 600;")
@@ -396,7 +414,14 @@ class ConvertPage(QWidget):
         self._super_size_input = QLineEdit()
         self._super_size_input.setProperty("mono", True)
         self._super_size_input.setMinimumWidth(0)
-        self._super_size_input.textChanged.connect(self._update_storage_and_budget)
+        self._super_size_input.textChanged.connect(self._on_super_size_changed)
+
+        self._super_size_err_lbl = QLabel()
+        self._super_size_err_lbl.setWordWrap(True)
+        self._super_size_err_lbl.setStyleSheet(
+            f"color: {T.danger_fg}; font-size: 11px; font-weight: 500;"
+        )
+        self._super_size_err_lbl.setVisible(False)
 
         self._group_name_lbl = QLabel()
         self._group_name_lbl.setProperty("role", "metaKey")
@@ -428,15 +453,16 @@ class ConvertPage(QWidget):
 
         sp_lay.addWidget(self._super_size_lbl, 2, 0, 1, 2)
         sp_lay.addWidget(self._super_size_input, 3, 0, 1, 2)
-        sp_lay.addWidget(self._group_name_lbl, 4, 0)
-        sp_lay.addWidget(self._group_size_lbl, 4, 1)
-        sp_lay.addWidget(self._group_name_input, 5, 0)
-        sp_lay.addWidget(self._group_size_input, 5, 1)
-        sp_lay.addWidget(self._slots_lbl, 6, 0)
-        sp_lay.addWidget(self._meta_size_lbl, 6, 1)
-        sp_lay.addWidget(self._slots_spin, 7, 0)
-        sp_lay.addWidget(self._meta_size_input, 7, 1)
-        sp_lay.addWidget(self._cleanup_logical_chk, 8, 0, 1, 2)
+        sp_lay.addWidget(self._super_size_err_lbl, 4, 0, 1, 2)
+        sp_lay.addWidget(self._group_name_lbl, 5, 0)
+        sp_lay.addWidget(self._group_size_lbl, 5, 1)
+        sp_lay.addWidget(self._group_name_input, 6, 0)
+        sp_lay.addWidget(self._group_size_input, 6, 1)
+        sp_lay.addWidget(self._slots_lbl, 7, 0)
+        sp_lay.addWidget(self._meta_size_lbl, 7, 1)
+        sp_lay.addWidget(self._slots_spin, 8, 0)
+        sp_lay.addWidget(self._meta_size_input, 8, 1)
+        sp_lay.addWidget(self._cleanup_logical_chk, 9, 0, 1, 2)
         sp_lay.setColumnStretch(0, 1)
         sp_lay.setColumnStretch(1, 1)
 
@@ -474,38 +500,6 @@ class ConvertPage(QWidget):
         self._disk_pill = StatusPill("", "neutral", "hard_drive")
         self._disk_pill.setVisible(False)
         out_lay.addWidget(self._disk_pill)
-
-        # Disable AVB / dm-verity option
-        self._avb_chk = WrappedCheckBox()
-        self._avb_chk.setStyleSheetLabel(f"color: {T.text_primary}; font-size: 13px; font-weight: 500;")
-        self._avb_hint_lbl = QLabel()
-        self._avb_hint_lbl.setProperty("role", "muted")
-        self._avb_hint_lbl.setWordWrap(True)
-        self._avb_hint_lbl.setContentsMargins(24, 0, 0, 0)
-        out_lay.addWidget(self._avb_chk)
-        out_lay.addWidget(self._avb_hint_lbl)
-
-        # Patch vendor_boot.img AVB bypass (fstab + AVB0 hash footer)
-        vb_row = QHBoxLayout()
-        vb_row.setSpacing(8)
-        self._patch_vb_chk = WrappedCheckBox()
-        self._patch_vb_chk.setStyleSheetLabel(
-            f"color: {T.text_primary}; font-size: 13px; font-weight: 500;"
-        )
-        self._patch_vb_file_btn = QPushButton()
-        self._patch_vb_file_btn.setProperty("variant", "subtle")
-        self._patch_vb_file_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._patch_vb_file_btn.setIcon(svg_icon("tools", T.accent, size=13))
-        self._patch_vb_file_btn.clicked.connect(self._patch_standalone_vendor_boot)
-        vb_row.addWidget(self._patch_vb_chk, 1)
-        vb_row.addWidget(self._patch_vb_file_btn, 0, Qt.AlignmentFlag.AlignTop)
-
-        self._patch_vb_hint_lbl = QLabel()
-        self._patch_vb_hint_lbl.setProperty("role", "muted")
-        self._patch_vb_hint_lbl.setWordWrap(True)
-        self._patch_vb_hint_lbl.setContentsMargins(24, 0, 0, 0)
-        out_lay.addLayout(vb_row)
-        out_lay.addWidget(self._patch_vb_hint_lbl)
 
         # Optional archive format
         arch_row = QHBoxLayout()
@@ -627,8 +621,8 @@ class ConvertPage(QWidget):
 
         right_splitter.addWidget(top_right_col)
         right_splitter.addWidget(exec_container)
-        right_splitter.setStretchFactor(0, 62)
-        right_splitter.setStretchFactor(1, 38)
+        right_splitter.setStretchFactor(0, 68)
+        right_splitter.setStretchFactor(1, 32)
 
         splitter.addWidget(left_widget)
         splitter.addWidget(right_splitter)
@@ -696,11 +690,6 @@ class ConvertPage(QWidget):
         self._out_section_lbl.setText(t("convert.output_section"))
         self._out_dir_lbl.setText(t("convert.output_dir_label"))
         self._out_browse_btn.setText(t("common.browse"))
-        self._avb_chk.setText(t("convert.avb_checkbox"))
-        self._avb_hint_lbl.setText(t("convert.avb_hint"))
-        self._patch_vb_chk.setText(t("convert.vendor_boot_avb_checkbox"))
-        self._patch_vb_hint_lbl.setText(t("convert.vendor_boot_avb_hint"))
-        self._patch_vb_file_btn.setText(t("convert.vendor_boot_patch_btn"))
         self._archive_lbl.setText(t("convert.archive_label"))
         self._archive_combo.setItemText(0, t("convert.archive_none"))
         self._archive_combo.setItemText(1, t("convert.archive_zip"))
@@ -721,9 +710,25 @@ class ConvertPage(QWidget):
             ]
         )
 
+        self._validate_super_size_state()
+
         if not self._rom_info:
             self._status_lbl.setText(t("convert.status_idle"))
         else:
+            vab_txt = (
+                t("common.yes") if self._rom_info.dynamic_info.virtual_ab else t("common.no")
+            )
+            if self._rom_info.dynamic_info.virtual_ab_compression:
+                vab_txt += " (Compressed)"
+            self._meta_vals["vab"].setText(vab_txt)
+            if not self._is_converting():
+                self._status_lbl.setText(
+                    t(
+                        "convert.status_ready",
+                        codename=self._rom_info.codename or t("common.unknown"),
+                        count=len(self._rom_info.partitions),
+                    )
+                )
             self._update_mismatch_banner()
             self._update_storage_and_budget()
             self._update_disk_space_indicator()
@@ -734,6 +739,7 @@ class ConvertPage(QWidget):
         self._update_mismatch_banner()
         if device and device.super_size_bytes and not self._super_size_input.text().strip():
             self._super_size_input.setText(str(device.super_size_bytes))
+            self._validate_super_size_state()
             self._update_storage_and_budget()
 
     def is_busy(self) -> bool:
@@ -827,6 +833,7 @@ class ConvertPage(QWidget):
         self._selection_map = {p.name: True for p in info.partitions}
         self._fallback_lbl.setVisible(info.used_logical_fallback)
         self._populate_partition_table()
+        self._validate_super_size_state()
         self._update_mismatch_banner()
         self._update_storage_and_budget()
         self._update_disk_space_indicator()
@@ -907,6 +914,7 @@ class ConvertPage(QWidget):
             self._populating_table = False
 
         self._refresh_table_visibility()
+        self._update_header_check_state()
         self._update_storage_and_budget()
 
     def _on_table_item_changed(self, item: QTableWidgetItem) -> None:
@@ -915,7 +923,43 @@ class ConvertPage(QWidget):
         name = item.data(Qt.ItemDataRole.UserRole)
         if name:
             self._selection_map[name] = item.checkState() == Qt.CheckState.Checked
+            self._update_header_check_state()
             self._update_storage_and_budget()
+
+    def _on_header_toggle_all(self, select_all: bool) -> None:
+        if select_all:
+            self._select_all_partitions()
+        else:
+            self._select_no_partitions()
+
+    def _update_header_check_state(self) -> None:
+        if not self._rom_info or not self._rom_info.partitions:
+            self._header_view.set_check_state(Qt.CheckState.Unchecked)
+            return
+        total = len(self._rom_info.partitions)
+        checked = sum(1 for p in self._rom_info.partitions if self._selection_map.get(p.name, False))
+        if checked == 0:
+            self._header_view.set_check_state(Qt.CheckState.Unchecked)
+        elif checked == total:
+            self._header_view.set_check_state(Qt.CheckState.Checked)
+        else:
+            self._header_view.set_check_state(Qt.CheckState.PartiallyChecked)
+
+    def _apply_selection_to_table_rows(self) -> None:
+        """Fast in-place sync of column-0 checkboxes without recreating the table."""
+        self._populating_table = True
+        try:
+            for row in range(self._table.rowCount()):
+                chk_item = self._table.item(row, 0)
+                if not chk_item:
+                    continue
+                pname = chk_item.data(Qt.ItemDataRole.UserRole)
+                checked = self._selection_map.get(pname, False)
+                chk_item.setCheckState(
+                    Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
+                )
+        finally:
+            self._populating_table = False
 
     def _set_filter_mode(self, mode: str) -> None:
         self._filter_mode = mode
@@ -944,21 +988,27 @@ class ConvertPage(QWidget):
             return
         for p in self._rom_info.partitions:
             self._selection_map[p.name] = True
-        self._populate_partition_table()
+        self._apply_selection_to_table_rows()
+        self._update_header_check_state()
+        self._update_storage_and_budget()
 
     def _select_no_partitions(self) -> None:
         if not self._rom_info:
             return
         for p in self._rom_info.partitions:
             self._selection_map[p.name] = False
-        self._populate_partition_table()
+        self._apply_selection_to_table_rows()
+        self._update_header_check_state()
+        self._update_storage_and_budget()
 
     def _select_logical_only(self) -> None:
         if not self._rom_info:
             return
         for p in self._rom_info.partitions:
             self._selection_map[p.name] = p.is_logical
-        self._populate_partition_table()
+        self._apply_selection_to_table_rows()
+        self._update_header_check_state()
+        self._update_storage_and_budget()
 
     def _update_mismatch_banner(self) -> None:
         if (
@@ -998,8 +1048,54 @@ class ConvertPage(QWidget):
         set_dynamic_prop(self._hybrid_card, "selected", not is_super)
         set_dynamic_prop(self._super_card, "selected", is_super)
         self._super_params_box.setVisible(is_super)
+        self._validate_super_size_state()
         self._update_storage_and_budget()
         self._update_disk_space_indicator()
+
+    def _on_super_size_changed(self) -> None:
+        self._validate_super_size_state()
+        self._update_storage_and_budget()
+
+    def _is_converting(self) -> bool:
+        return bool(self._convert_worker and self._convert_worker.isRunning())
+
+    def _validate_super_size_state(self) -> bool:
+        """Strictly validate Super partition size when MiFlash super.img mode is active.
+
+        Disables Start Conversion, applies red border, and displays inline format guidance when invalid.
+        Clears error state immediately when valid or when Hybrid Fastboot mode is selected.
+        """
+        if self._current_mode() != ConversionMode.MIFLASH_SUPER:
+            self._super_size_error_key = ""
+            set_dynamic_prop(self._super_size_input, "invalid", False)
+            self._super_size_err_lbl.setVisible(False)
+            self._start_btn.setEnabled(not self._is_converting())
+            return True
+
+        raw = self._super_size_input.text().strip()
+        if not raw:
+            self._super_size_error_key = "convert.super_size_err_empty"
+            set_dynamic_prop(self._super_size_input, "invalid", True)
+            self._super_size_err_lbl.setText(self.i18n.t(self._super_size_error_key))
+            self._super_size_err_lbl.setVisible(True)
+            self._start_btn.setEnabled(False)
+            return False
+
+        try:
+            parse_strict_super_size(raw)
+        except ValueError:
+            self._super_size_error_key = "convert.super_size_err_invalid"
+            set_dynamic_prop(self._super_size_input, "invalid", True)
+            self._super_size_err_lbl.setText(self.i18n.t(self._super_size_error_key))
+            self._super_size_err_lbl.setVisible(True)
+            self._start_btn.setEnabled(False)
+            return False
+
+        self._super_size_error_key = ""
+        set_dynamic_prop(self._super_size_input, "invalid", False)
+        self._super_size_err_lbl.setVisible(False)
+        self._start_btn.setEnabled(not self._is_converting())
+        return True
 
     def _parse_current_super_limit(self) -> int:
         if self._current_mode() != ConversionMode.MIFLASH_SUPER:
@@ -1013,7 +1109,7 @@ class ConvertPage(QWidget):
         sup_txt = self._super_size_input.text().strip()
         if sup_txt:
             try:
-                return max(0, parse_size_bytes(sup_txt) - DEFAULT_SUPER_GROUP_OVERHEAD)
+                return max(0, parse_strict_super_size(sup_txt) - DEFAULT_SUPER_GROUP_OVERHEAD)
             except ValueError:
                 return 0
         return 0
@@ -1116,6 +1212,7 @@ class ConvertPage(QWidget):
             self._super_size_input.setText(str(self._device_info.super_size_bytes))
             if self._device_info.slot_count in (1, 2):
                 self._slots_spin.setValue(self._device_info.slot_count)
+            self._validate_super_size_state()
             self._update_storage_and_budget()
             self._log_console.append_log(
                 "OK",
@@ -1128,9 +1225,7 @@ class ConvertPage(QWidget):
     # ================= CONVERSION EXECUTION =================
     def _build_super_config(self) -> SuperBuildConfig:
         sup_raw = self._super_size_input.text().strip()
-        if not sup_raw:
-            raise ValueError("Super partition size is required.")
-        super_bytes = parse_size_bytes(sup_raw)
+        super_bytes = parse_strict_super_size(sup_raw)
         group_name = self._group_name_input.text().strip()
         if not group_name:
             raise ValueError("Dynamic partition group name is required.")
@@ -1144,16 +1239,24 @@ class ConvertPage(QWidget):
             metadata_size=meta_size,
             metadata_slots=self._slots_spin.value(),
             cleanup_logical_images=self._cleanup_logical_chk.isChecked(),
+            super_size_raw=sup_raw,
         )
 
     def _start_conversion(self) -> None:
         t = self.i18n.t
+        mode = self._current_mode()
+        if mode == ConversionMode.MIFLASH_SUPER and not self._validate_super_size_state():
+            self._super_size_input.setFocus()
+            return
+
         if not self._rom_info:
             QMessageBox.warning(self, t("common.warning"), t("convert.err_no_rom"))
             return
 
         selected_names = [
-            p.name for p in self._rom_info.partitions if self._selection_map.get(p.name, False)
+            p.name
+            for p in self._rom_info.partitions
+            if self._selection_map.get(p.name, False)
         ]
         if not selected_names:
             QMessageBox.warning(self, t("common.warning"), t("convert.err_no_parts"))
@@ -1166,7 +1269,6 @@ class ConvertPage(QWidget):
             self.open_tools_requested.emit()
             return
 
-        mode = self._current_mode()
         super_cfg: Optional[SuperBuildConfig] = None
         if mode == ConversionMode.MIFLASH_SUPER:
             if not statuses["lpmake"].found:
@@ -1206,8 +1308,6 @@ class ConvertPage(QWidget):
             output_dir=out_dir,
             mode=mode,
             selected_partitions=selected_names,
-            disable_avb=self._avb_chk.isChecked(),
-            patch_vendor_boot_avb=self._patch_vb_chk.isChecked(),
             archive_format=arch_fmt,
             super_config=super_cfg,
             concurrency=self.config_store.settings.extraction_concurrency,
@@ -1240,13 +1340,20 @@ class ConvertPage(QWidget):
             self._convert_worker.cancel()
 
     def _set_running_ui(self, running: bool) -> None:
-        self._start_btn.setEnabled(not running)
         self._cancel_btn.setVisible(running)
         self._cancel_btn.setEnabled(running)
         self._drop_zone.setEnabled(not running)
         self._table.setEnabled(not running)
+        self._header_view.set_check_enabled(not running)
+        self._sel_all_btn.setEnabled(not running)
+        self._sel_none_btn.setEnabled(not running)
+        self._sel_logical_btn.setEnabled(not running)
         self._radio_hybrid.setEnabled(not running)
         self._radio_super.setEnabled(not running)
+        if running:
+            self._start_btn.setEnabled(False)
+        else:
+            self._validate_super_size_state()
 
     def _on_stage_changed(self, idx: int, _label: str) -> None:
         self._stepper.set_stage(idx)
@@ -1296,52 +1403,3 @@ class ConvertPage(QWidget):
     def _on_open_output_folder(self) -> None:
         if self._last_output_dir and Path(self._last_output_dir).exists():
             os.startfile(self._last_output_dir)  # type: ignore[attr-defined]
-
-    def _patch_standalone_vendor_boot(self) -> None:
-        if self._vb_patch_worker and self._vb_patch_worker.isRunning():
-            return
-        t = self.i18n.t
-        in_file, _ = QFileDialog.getOpenFileName(
-            self,
-            t("convert.vendor_boot_pick_in"),
-            "",
-            "Vendor Boot Image (*.img);;All Files (*.*)",
-        )
-        if not in_file:
-            return
-        in_path = Path(in_file)
-        suggested_out = str(in_path.with_name(f"{in_path.stem}_avb_bypass.img"))
-        out_file, _ = QFileDialog.getSaveFileName(
-            self,
-            t("convert.vendor_boot_pick_out"),
-            suggested_out,
-            "Vendor Boot Image (*.img);;All Files (*.*)",
-        )
-        if not out_file:
-            return
-
-        self._patch_vb_file_btn.setEnabled(False)
-        worker = VendorBootPatchWorker(in_path, Path(out_file), self)
-        worker.log_message.connect(self._log_console.append_log)
-        worker.finished_ok.connect(self._on_standalone_vb_patched)
-        worker.failed.connect(self._on_standalone_vb_failed)
-        self._vb_patch_worker = worker
-        worker.start()
-
-    def _on_standalone_vb_patched(self, res: VendorBootPatchResult) -> None:
-        self._patch_vb_file_btn.setEnabled(True)
-        t = self.i18n.t
-        if res.already_bypassed:
-            msg = t("convert.vendor_boot_done_clean", name=res.output_path.name)
-        else:
-            msg = t(
-                "convert.vendor_boot_done_ok",
-                name=res.output_path.name,
-                count=res.flags_removed,
-                fstabs=", ".join(res.patched_fstabs),
-            )
-        QMessageBox.information(self, t("common.success"), msg)
-
-    def _on_standalone_vb_failed(self, err: str) -> None:
-        self._patch_vb_file_btn.setEnabled(True)
-        QMessageBox.critical(self, self.i18n.t("common.error"), err)

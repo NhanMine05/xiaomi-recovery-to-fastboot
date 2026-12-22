@@ -6,14 +6,16 @@ from datetime import datetime
 from pathlib import Path
 from typing import List, Optional, Tuple
 
-from PySide6.QtCore import QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QRect, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QColor,
     QDragEnterEvent,
     QDragLeaveEvent,
     QDropEvent,
+    QMouseEvent,
     QPainter,
     QPainterPath,
+    QPen,
     QTextCharFormat,
     QTextCursor,
 )
@@ -24,6 +26,7 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFrame,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
     QLineEdit,
     QPlainTextEdit,
@@ -34,6 +37,7 @@ from PySide6.QtWidgets import (
 )
 
 from core.i18n import I18nManager
+from core.log_sanitizer import process_log_line
 from core.models import format_bytes
 from ui.icons import svg_icon, svg_pixmap
 from ui.theme import TOKENS as T
@@ -538,6 +542,19 @@ class LogConsole(QFrame):
 
     def append_log(self, level: str, message: str) -> None:
         level_up = level.upper()
+        # Defense-in-depth sanitization & benign "unknown command" suppression
+        if level_up == "CMD":
+            raw_lines = [message.strip()] if message and message.strip() else []
+            clean_lines = [ln for ln in raw_lines if ln]
+        else:
+            clean_lines = []
+            for seg in str(message).splitlines():
+                processed = process_log_line(seg)
+                if processed is not None:
+                    clean_lines.append(processed)
+        if not clean_lines:
+            return
+
         color_hex = self.LEVEL_COLORS.get(level_up, T.log_info)
         ts = datetime.now().strftime("%H:%M:%S")
 
@@ -546,16 +563,18 @@ class LogConsole(QFrame):
 
         ts_fmt = QTextCharFormat()
         ts_fmt.setForeground(QColor(T.log_time))
-        cursor.insertText(f"[{ts}] ", ts_fmt)
 
         lvl_fmt = QTextCharFormat()
         lvl_fmt.setForeground(QColor(color_hex))
         lvl_fmt.setFontWeight(700)
-        cursor.insertText(f"[{level_up:<5}] ", lvl_fmt)
 
         msg_fmt = QTextCharFormat()
         msg_fmt.setForeground(QColor(color_hex if level_up in ("ERROR", "WARN", "CMD") else T.log_info))
-        cursor.insertText(f"{message}\n", msg_fmt)
+
+        for line_txt in clean_lines:
+            cursor.insertText(f"[{ts}] ", ts_fmt)
+            cursor.insertText(f"[{level_up:<5}] ", lvl_fmt)
+            cursor.insertText(f"{line_txt}\n", msg_fmt)
 
         self._editor.setTextCursor(cursor)
         self._editor.ensureCursorVisible()
@@ -834,3 +853,203 @@ class FlashStepErrorDialog(QDialog):
     def _choose_skip(self) -> None:
         self.chosen_action = self.ACTION_SKIP
         self.accept()
+
+
+class CheckableHeaderView(QHeaderView):
+    """Horizontal table header embedding a master tri-state checkbox in column 0."""
+
+    toggled_all = Signal(bool)
+
+    def __init__(self, check_column: int = 0, parent: Optional[QWidget] = None) -> None:
+        super().__init__(Qt.Orientation.Horizontal, parent)
+        self._check_column = check_column
+        self._check_state: Qt.CheckState = Qt.CheckState.Unchecked
+        self._enabled: bool = True
+        self.setSectionsClickable(True)
+
+    @property
+    def check_state(self) -> Qt.CheckState:
+        return self._check_state
+
+    def set_check_state(self, state: Qt.CheckState) -> None:
+        if self._check_state != state:
+            self._check_state = state
+            self.viewport().update()
+
+    def set_check_enabled(self, enabled: bool) -> None:
+        self._enabled = enabled
+        self.viewport().update()
+
+    def _checkbox_rect(self, section_rect: QRect) -> QRectF:
+        box = 16.0
+        x = float(section_rect.left()) + 8.0
+        y = float(section_rect.top()) + (section_rect.height() - box) / 2.0
+        return QRectF(x, y, box, box)
+
+    def paintSection(self, painter: QPainter, rect: QRect, logicalIndex: int) -> None:
+        if logicalIndex != self._check_column:
+            super().paintSection(painter, rect, logicalIndex)
+            return
+
+        # Paint native styled background & border, suppressing default text so we position text beside box
+        painter.save()
+        painter.fillRect(rect, QColor(T.panel_bg))
+        painter.setPen(QColor(T.border))
+        painter.drawLine(rect.left(), rect.bottom(), rect.right(), rect.bottom())
+        painter.setPen(QColor("#232832"))
+        painter.drawLine(rect.right(), rect.top(), rect.right(), rect.bottom())
+
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        box_rect = self._checkbox_rect(rect)
+        is_checked = self._check_state == Qt.CheckState.Checked
+        is_partial = self._check_state == Qt.CheckState.PartiallyChecked
+
+        if is_checked or is_partial:
+            bg_col = QColor(T.accent if self._enabled else "#3B2C22")
+            border_col = bg_col
+        else:
+            bg_col = QColor(T.well_bg)
+            border_col = QColor(T.border_strong if self._enabled else "#282D36")
+
+        painter.setBrush(bg_col)
+        painter.setPen(QPen(border_col, 1.0))
+        painter.drawRoundedRect(box_rect, 4.0, 4.0)
+
+        if is_checked:
+            pen = QPen(QColor(T.accent_on), 2.1, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+            painter.setPen(pen)
+            cx, cy, w, h = box_rect.x(), box_rect.y(), box_rect.width(), box_rect.height()
+            painter.drawLine(
+                int(cx + w * 0.22),
+                int(cy + h * 0.52),
+                int(cx + w * 0.43),
+                int(cy + h * 0.72),
+            )
+            painter.drawLine(
+                int(cx + w * 0.43),
+                int(cy + h * 0.72),
+                int(cx + w * 0.78),
+                int(cy + h * 0.30),
+            )
+        elif is_partial:
+            pen = QPen(QColor(T.accent_on), 2.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+            painter.setPen(pen)
+            cx, cy, w, h = box_rect.x(), box_rect.y(), box_rect.width(), box_rect.height()
+            mid_y = int(cy + h * 0.5)
+            painter.drawLine(int(cx + w * 0.24), mid_y, int(cx + w * 0.76), mid_y)
+
+        # Draw column header text cleanly to the right of the checkbox
+        model = self.model()
+        label = ""
+        if model is not None:
+            hdr_val = model.headerData(logicalIndex, self.orientation(), Qt.ItemDataRole.DisplayRole)
+            if hdr_val is not None:
+                label = str(hdr_val)
+        if label:
+            text_rect = QRect(
+                int(box_rect.right()) + 6,
+                rect.top(),
+                max(0, rect.right() - int(box_rect.right()) - 8),
+                rect.height(),
+            )
+            font = painter.font()
+            font.setPointSize(9)
+            font.setBold(True)
+            painter.setFont(font)
+            painter.setPen(QColor(T.text_secondary))
+            painter.drawText(
+                text_rect,
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                label,
+            )
+
+        painter.restore()
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and self._enabled:
+            pos = event.position().toPoint()
+            idx = self.logicalIndexAt(pos)
+            if idx == self._check_column:
+                select_all = self._check_state != Qt.CheckState.Checked
+                self.toggled_all.emit(select_all)
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+
+class DriverAlertBanner(QFrame):
+    """Non-intrusive dismissible banner prompting missing Qualcomm / MediaTek USB drivers."""
+
+    install_clicked = Signal()
+    update_link_clicked = Signal()
+    dismiss_clicked = Signal()
+
+    def __init__(self, i18n: I18nManager, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.i18n = i18n
+        self.setProperty("banner", "warning")
+        self._missing_list: List[str] = []
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(14, 9, 12, 9)
+        lay.setSpacing(10)
+
+        icon_lbl = QLabel()
+        icon_lbl.setFixedSize(18, 18)
+        icon_lbl.setPixmap(svg_pixmap("usb", T.warning_fg, size=18))
+
+        text_col = QVBoxLayout()
+        text_col.setContentsMargins(0, 0, 0, 0)
+        text_col.setSpacing(1)
+        self._title_lbl = QLabel()
+        self._title_lbl.setStyleSheet(
+            f"background: transparent; border: none; color: {T.warning_fg}; font-size: 12px; font-weight: 600;"
+        )
+        self._body_lbl = QLabel()
+        self._body_lbl.setWordWrap(True)
+        self._body_lbl.setStyleSheet(
+            f"background: transparent; border: none; color: {T.text_primary}; font-size: 12px;"
+        )
+        text_col.addWidget(self._title_lbl)
+        text_col.addWidget(self._body_lbl)
+
+        self._install_btn = QPushButton()
+        self._install_btn.setProperty("variant", "primary")
+        self._install_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._install_btn.setIcon(svg_icon("download", T.accent_on, size=13))
+        self._install_btn.clicked.connect(self.install_clicked.emit)
+
+        self._update_btn = QPushButton()
+        self._update_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._update_btn.setIcon(svg_icon("external_link", T.text_primary, size=13))
+        self._update_btn.clicked.connect(self.update_link_clicked.emit)
+
+        self._dismiss_btn = QPushButton()
+        self._dismiss_btn.setProperty("variant", "subtle")
+        self._dismiss_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._dismiss_btn.setIcon(svg_icon("x", T.text_secondary, size=13))
+        self._dismiss_btn.clicked.connect(self.dismiss_clicked.emit)
+
+        lay.addWidget(icon_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+        lay.addLayout(text_col, 1)
+        lay.addWidget(self._install_btn)
+        lay.addWidget(self._update_btn)
+        lay.addWidget(self._dismiss_btn)
+
+        self.retranslate()
+
+    def set_missing_drivers(self, missing: List[str]) -> None:
+        self._missing_list = list(missing)
+        self.retranslate()
+
+    def set_busy(self, busy: bool) -> None:
+        self._install_btn.setEnabled(not busy)
+
+    def retranslate(self) -> None:
+        t = self.i18n.t
+        self._title_lbl.setText(t("drivers.banner_title"))
+        missing_str = ", ".join(self._missing_list) if self._missing_list else "Qualcomm / MediaTek"
+        self._body_lbl.setText(t("drivers.banner_body", missing=missing_str))
+        self._install_btn.setText(escape_btn_text(t("drivers.install_btn")))
+        self._update_btn.setText(escape_btn_text(t("drivers.update_btn")))
+        self._dismiss_btn.setText(t("drivers.dismiss_btn"))

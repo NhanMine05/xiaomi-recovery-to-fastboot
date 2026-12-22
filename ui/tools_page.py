@@ -13,23 +13,29 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QProgressBar,
     QPushButton,
+    QScrollArea,
+    QSplitter,
     QVBoxLayout,
     QWidget,
 )
 
 from core.config_store import ConfigStore
+from core.driver_manager import DriverCheckResult
 from core.i18n import I18nManager
 from core.models import ToolStatus, format_bytes
 from core.tool_manager import ToolDownloadWorker, ToolManager
 from ui.icons import svg_icon, svg_pixmap
 from ui.theme import TOKENS as T
-from ui.widgets import LogConsole, StatusPill
+from ui.widgets import LogConsole, StatusPill, escape_btn_text
 
 
 class ToolsPage(QWidget):
-    """Detects external CLI tools in ./bin/, handles 1-click downloads, and custom path overrides."""
+    """Detects external CLI tools in ./bin/, manages USB drivers, overrides, and 1-click downloads."""
 
     tools_updated = Signal(dict)  # Dict[str, ToolStatus]
+    check_drivers_requested = Signal()
+    install_drivers_requested = Signal()
+    open_driver_url_requested = Signal()
 
     def __init__(
         self,
@@ -44,6 +50,8 @@ class ToolsPage(QWidget):
         self.tool_manager = tool_manager
 
         self._statuses: Dict[str, ToolStatus] = {}
+        self._driver_status: Optional[DriverCheckResult] = None
+        self._driver_busy: bool = False
         self._download_worker: Optional[ToolDownloadWorker] = None
         self._rows: Dict[str, dict] = {}
 
@@ -90,6 +98,17 @@ class ToolsPage(QWidget):
         toolbar.addStretch(1)
         toolbar.addWidget(self._cancel_dl_btn)
         root.addLayout(toolbar)
+
+        splitter = QSplitter(Qt.Orientation.Vertical)
+        splitter.setChildrenCollapsible(False)
+
+        cards_scroll = QScrollArea()
+        cards_scroll.setWidgetResizable(True)
+        cards_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        cards_container = QWidget()
+        cards_lay = QVBoxLayout(cards_container)
+        cards_lay.setContentsMargins(0, 0, 4, 0)
+        cards_lay.setSpacing(10)
 
         # Tool Panels (flat single-level panels, zero nested cards)
         for key, title in (
@@ -191,7 +210,7 @@ class ToolsPage(QWidget):
                 p_lay.addLayout(url_row)
                 url_row_widgets = (url_lbl, url_edit, url_save_btn)
 
-            root.addWidget(panel)
+            cards_lay.addWidget(panel)
             self._rows[key] = {
                 "status_pill": status_pill,
                 "custom_pill": custom_pill,
@@ -205,8 +224,84 @@ class ToolsPage(QWidget):
                 "url_widgets": url_row_widgets,
             }
 
+        # Qualcomm & MediaTek USB Drivers Panel
+        drv_panel = QFrame()
+        drv_panel.setProperty("panel", True)
+        drv_lay = QVBoxLayout(drv_panel)
+        drv_lay.setContentsMargins(14, 12, 14, 12)
+        drv_lay.setSpacing(8)
+
+        drv_top = QHBoxLayout()
+        drv_top.setSpacing(10)
+
+        drv_ic = QLabel()
+        drv_ic.setFixedSize(32, 32)
+        drv_ic.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        drv_ic.setPixmap(svg_pixmap("usb", T.accent, size=17))
+        drv_ic.setStyleSheet(
+            f"background-color: {T.well_bg}; border: 1px solid {T.border}; border-radius: 7px;"
+        )
+
+        drv_info_col = QVBoxLayout()
+        drv_info_col.setSpacing(3)
+        self._drv_title_lbl = QLabel()
+        self._drv_title_lbl.setProperty("role", "sectionTitle")
+        self._drv_desc_lbl = QLabel()
+        self._drv_desc_lbl.setProperty("role", "muted")
+        self._drv_desc_lbl.setWordWrap(True)
+        drv_info_col.addWidget(self._drv_title_lbl)
+        drv_info_col.addWidget(self._drv_desc_lbl)
+
+        self._drv_check_btn = QPushButton()
+        self._drv_check_btn.setProperty("variant", "subtle")
+        self._drv_check_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._drv_check_btn.setIcon(svg_icon("refresh", T.text_secondary, size=13))
+        self._drv_check_btn.clicked.connect(self.check_drivers_requested.emit)
+
+        self._drv_install_btn = QPushButton()
+        self._drv_install_btn.setProperty("variant", "primary")
+        self._drv_install_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._drv_install_btn.setIcon(svg_icon("download", T.accent_on, size=13))
+        self._drv_install_btn.clicked.connect(self.install_drivers_requested.emit)
+
+        self._drv_update_btn = QPushButton()
+        self._drv_update_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._drv_update_btn.setIcon(svg_icon("external_link", T.text_primary, size=13))
+        self._drv_update_btn.clicked.connect(self.open_driver_url_requested.emit)
+
+        drv_top.addWidget(drv_ic, 0, Qt.AlignmentFlag.AlignTop)
+        drv_top.addLayout(drv_info_col, 1)
+        drv_top.addWidget(self._drv_check_btn)
+        drv_top.addWidget(self._drv_install_btn)
+        drv_top.addWidget(self._drv_update_btn)
+        drv_lay.addLayout(drv_top)
+
+        drv_pills_row = QHBoxLayout()
+        drv_pills_row.setSpacing(8)
+        self._qcom_pill = StatusPill("", "neutral", "info")
+        self._mtk_pill = StatusPill("", "neutral", "info")
+        self._google_pill = StatusPill("", "neutral", "info")
+        drv_pills_row.addWidget(self._qcom_pill)
+        drv_pills_row.addWidget(self._mtk_pill)
+        drv_pills_row.addWidget(self._google_pill)
+        drv_pills_row.addStretch(1)
+        drv_lay.addLayout(drv_pills_row)
+
+        self._drv_local_lbl = QLabel()
+        self._drv_local_lbl.setProperty("role", "monoMuted")
+        self._drv_local_lbl.setWordWrap(True)
+        drv_lay.addWidget(self._drv_local_lbl)
+
+        cards_lay.addWidget(drv_panel)
+        cards_lay.addStretch(1)
+        cards_scroll.setWidget(cards_container)
+
         self._log_console = LogConsole(self.i18n, "tools.log_section")
-        root.addWidget(self._log_console, 1)
+        splitter.addWidget(cards_scroll)
+        splitter.addWidget(self._log_console)
+        splitter.setStretchFactor(0, 68)
+        splitter.setStretchFactor(1, 32)
+        root.addWidget(splitter, 1)
 
     def retranslate(self) -> None:
         t = self.i18n.t
@@ -228,7 +323,72 @@ class ToolsPage(QWidget):
                 url_lbl.setText(t("tools.lpmake_url_label"))
                 url_save_btn.setText(t("tools.lpmake_url_save"))
 
+        self._drv_title_lbl.setText(t("drivers.section_title"))
+        self._drv_desc_lbl.setText(t("drivers.section_desc"))
+        self._drv_check_btn.setText(t("drivers.check_btn"))
+        self._drv_install_btn.setText(escape_btn_text(t("drivers.install_btn")))
+        self._drv_update_btn.setText(escape_btn_text(t("drivers.update_btn")))
+
         self._render_statuses()
+        self._render_driver_status()
+
+    def append_log(self, level: str, message: str) -> None:
+        self._log_console.append_log(level, message)
+
+    def set_driver_status(self, result: Optional[DriverCheckResult]) -> None:
+        self._driver_status = result
+        self._render_driver_status()
+
+    def set_driver_busy(self, busy: bool) -> None:
+        self._driver_busy = busy
+        self._drv_check_btn.setEnabled(not busy)
+        self._drv_install_btn.setEnabled(not busy)
+
+    def _render_driver_status(self) -> None:
+        t = self.i18n.t
+        st = self._driver_status
+        if st is None:
+            checking = t("drivers.checking")
+            self._qcom_pill.set_state(f"{t('drivers.qcom_label')}: {checking}", "neutral", "refresh")
+            self._mtk_pill.set_state(f"{t('drivers.mtk_label')}: {checking}", "neutral", "refresh")
+            self._google_pill.set_state(f"{t('drivers.google_label')}: {checking}", "neutral", "refresh")
+            self._drv_local_lbl.setText("")
+            return
+
+        if st.qualcomm_installed:
+            self._qcom_pill.set_state(
+                f"{t('drivers.qcom_label')}: {t('drivers.installed')}", "success", "check_circle"
+            )
+        else:
+            self._qcom_pill.set_state(
+                f"{t('drivers.qcom_label')}: {t('drivers.not_installed')}", "warning", "alert_triangle"
+            )
+
+        if st.mediatek_installed:
+            self._mtk_pill.set_state(
+                f"{t('drivers.mtk_label')}: {t('drivers.installed')}", "success", "check_circle"
+            )
+        else:
+            self._mtk_pill.set_state(
+                f"{t('drivers.mtk_label')}: {t('drivers.not_installed')}", "warning", "alert_triangle"
+            )
+
+        if st.google_fastboot_installed:
+            self._google_pill.set_state(
+                f"{t('drivers.google_label')}: {t('drivers.installed')}", "info", "check_circle"
+            )
+        else:
+            self._google_pill.set_state(
+                f"{t('drivers.google_label')}: {t('drivers.not_installed')}", "neutral", "info"
+            )
+
+        total_local = len(st.local_inf_files) + len(st.local_installers)
+        if st.local_package_available:
+            self._drv_local_lbl.setText(
+                t("drivers.local_ready", count=total_local, path=str(st.local_drivers_dir))
+            )
+        else:
+            self._drv_local_lbl.setText(t("drivers.local_missing"))
 
     def sync_urls_from_settings(self) -> None:
         url_widgets = self._rows["lpmake"]["url_widgets"]

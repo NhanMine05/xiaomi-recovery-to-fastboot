@@ -12,6 +12,7 @@ from typing import List, Optional, Sequence, Tuple
 
 from PySide6.QtCore import QThread, Signal
 
+from core.log_sanitizer import IncrementalLineDecoder
 from core.models import (
     ArchiveFormat,
     ConversionConfig,
@@ -21,6 +22,9 @@ from core.models import (
     align_up,
     format_bytes,
     get_subprocess_creation_flags,
+    is_boot_partition,
+    is_modem_partition,
+    parse_strict_super_size,
 )
 from core.packager import PackagingCancelled, archive_output_folder, bundle_platform_tools
 from core.script_generator import order_logical_partitions, write_conversion_scripts
@@ -246,26 +250,29 @@ class ConversionWorker(QThread):
             cmd,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
-            text=True,
-            errors="replace",
             creationflags=get_subprocess_creation_flags(),
         )
         with self._proc_lock:
             self._active_proc = proc
 
+        decoder = IncrementalLineDecoder(filter_unknown_command=True)
         try:
             assert proc.stdout is not None
             while True:
                 if self._cancel_event.is_set():
                     terminate_process_tree(proc)
                     raise ConversionCancelled("Conversion cancelled by user.")
-                line = proc.stdout.readline()
-                if not line and proc.poll() is not None:
-                    break
-                if line:
-                    clean = line.strip()
-                    if clean and on_line:
+                chunk = proc.stdout.read1(4096) if hasattr(proc.stdout, "read1") else proc.stdout.read(1024)
+                if not chunk:
+                    if proc.poll() is not None:
+                        break
+                    continue
+                for clean in decoder.feed(chunk):
+                    if on_line:
                         on_line(clean)
+            for clean in decoder.flush():
+                if on_line:
+                    on_line(clean)
             rc = proc.wait()
             if self._cancel_event.is_set():
                 raise ConversionCancelled("Conversion cancelled by user.")
@@ -313,10 +320,42 @@ class ConversionWorker(QThread):
                     "Download or configure lpmake.exe in the Tools tab."
                 )
             if not cfg.super_config:
-                raise ConversionError("Super partition configuration is missing.")
+                raise ConversionError(
+                    "Super partition size is required for MiFlash super.img (lpmake) mode."
+                )
+            if cfg.super_config.super_size_raw is not None:
+                try:
+                    parsed_super = parse_strict_super_size(cfg.super_config.super_size_raw)
+                except ValueError as exc:
+                    raise ConversionError(f"Invalid super partition size: {exc}") from exc
+                cfg.super_config.super_size_bytes = parsed_super
+            if cfg.super_config.super_size_bytes <= 0:
+                raise ConversionError(
+                    "Super partition size must be a positive integer in bytes or 0x hex."
+                )
 
         selected_set = set(cfg.selected_partitions)
         selected_infos = [p for p in rom.partitions if p.name in selected_set]
+
+        # Enforce skip_modem / skip_boot defensively in core pipeline so skipped partitions
+        # are never extracted and never emitted into generated flash scripts.
+        if cfg.skip_modem:
+            skipped_modem = [p.name for p in selected_infos if is_modem_partition(p.name)]
+            selected_infos = [p for p in selected_infos if not is_modem_partition(p.name)]
+            if skipped_modem:
+                self.log_message.emit(
+                    "INFO",
+                    f"Skipping modem/modemfirmware partitions by option: {', '.join(skipped_modem)}",
+                )
+        if cfg.skip_boot:
+            skipped_boot = [p.name for p in selected_infos if is_boot_partition(p.name)]
+            selected_infos = [p for p in selected_infos if not is_boot_partition(p.name)]
+            if skipped_boot:
+                self.log_message.emit(
+                    "INFO",
+                    f"Skipping boot partition by option: {', '.join(skipped_boot)}",
+                )
+
         if not selected_infos:
             raise ConversionError("No partitions selected for conversion.")
 
@@ -492,7 +531,6 @@ class ConversionWorker(QThread):
             mode=cfg.mode,
             physical_partitions=selected_physical,
             logical_partitions=selected_logical,
-            disable_avb=cfg.disable_avb,
             rom_version=rom.miui_or_hyperos_version,
             android_version=rom.android_version,
         )
