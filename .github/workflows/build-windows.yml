@@ -120,11 +120,34 @@ jobs:
           tar -czf dist/XiaomiRecoveryToFastbootStudio-linux-x64.tar.gz -C dist/linux_pkg XiaomiRecoveryToFastbootStudio
           ls -lh dist/XiaomiRecoveryToFastbootStudio-linux-x64.tar.gz
 
-      - name: Upload Linux x64 artifact
+      - name: Build & verify Debian/Ubuntu .deb package
+        env:
+          QT_QPA_PLATFORM: offscreen
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sed -i 's/\r$//' packaging/linux/build-deb.sh
+          chmod +x packaging/linux/build-deb.sh
+          ./packaging/linux/build-deb.sh dist/XiaomiRecoveryToFastbootStudio dist
+          DEB_FILE="$(ls dist/xiaomi-recovery-to-fastboot-studio_*_amd64.deb | head -n 1)"
+          dpkg-deb --info "$DEB_FILE"
+          dpkg-deb --contents "$DEB_FILE"
+          sudo apt-get install -y -qq --no-install-recommends "./$DEB_FILE"
+          which xiaomi-recovery-to-fastboot
+          xiaomi-recovery-to-fastboot --version
+          xiaomi-recovery-to-fastboot --smoke-test
+
+      - name: Upload Linux x64 tarball artifact
         uses: actions/upload-artifact@v4
         with:
           name: XiaomiRecoveryToFastbootStudio-linux-x64
           path: dist/XiaomiRecoveryToFastbootStudio-linux-x64.tar.gz
+          if-no-files-found: error
+
+      - name: Upload Linux amd64 .deb artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: XiaomiRecoveryToFastbootStudio-linux-deb
+          path: dist/xiaomi-recovery-to-fastboot-studio_*_amd64.deb
           if-no-files-found: error
 
   publish-release:
@@ -140,10 +163,16 @@ jobs:
           name: XiaomiRecoveryToFastbootStudio-windows-x64
           path: release-assets
 
-      - name: Download Linux artifact
+      - name: Download Linux tarball artifact
         uses: actions/download-artifact@v4
         with:
           name: XiaomiRecoveryToFastbootStudio-linux-x64
+          path: release-assets
+
+      - name: Download Linux .deb artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: XiaomiRecoveryToFastbootStudio-linux-deb
           path: release-assets
 
       - name: Publish GitHub Release on tag push
@@ -152,4 +181,5 @@ jobs:
           files: |
             release-assets/XiaomiRecoveryToFastbootStudio.exe
             release-assets/XiaomiRecoveryToFastbootStudio-linux-x64.tar.gz
+            release-assets/xiaomi-recovery-to-fastboot-studio_*_amd64.deb
           generate_release_notes: true
