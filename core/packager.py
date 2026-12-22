@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import tarfile
 import threading
@@ -9,7 +10,7 @@ import zipfile
 from pathlib import Path
 from typing import Callable, List, Optional
 
-from core.models import ArchiveFormat
+from core.models import ArchiveFormat, IS_WINDOWS
 from core.tool_manager import OPTIONAL_PLATFORM_TOOLS_FILES, REQUIRED_PLATFORM_TOOLS_FILES
 
 
@@ -47,7 +48,13 @@ def bundle_platform_tools(
     for name in REQUIRED_PLATFORM_TOOLS_FILES + OPTIONAL_PLATFORM_TOOLS_FILES:
         src = platform_tools_dir / name
         if src.is_file():
-            shutil.copy2(src, dest_dir / name)
+            dst = dest_dir / name
+            shutil.copy2(src, dst)
+            if not IS_WINDOWS and not name.endswith(".conf"):
+                try:
+                    os.chmod(dst, dst.stat().st_mode | 0o755)
+                except OSError:
+                    pass
             copied.append(name)
 
     if log_cb:

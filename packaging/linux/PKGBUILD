@@ -1,0 +1,45 @@
+# Maintainer: NhanMine05 <https://github.com/NhanMine05/xiaomi-recovery-to-fastboot>
+# Native CachyOS / Arch Linux PKGBUILD (uses system Python 3 + Qt6 PySide6 for minimal footprint)
+
+pkgname=xiaomi-recovery-to-fastboot-studio
+pkgver=1.2.0
+pkgrel=1
+pkgdesc="Xiaomi / Redmi / POCO Recovery-to-Fastboot ROM converter, Direct Flasher, ADB Debloater, Scrcpy & Vendor Boot No-AVB Studio"
+arch=('x86_64')
+url="https://github.com/NhanMine05/xiaomi-recovery-to-fastboot"
+license=('MIT')
+depends=(
+  'python'
+  'pyside6'
+  'python-lz4'
+  'android-tools'
+  'android-udev'
+)
+optdepends=(
+  'scrcpy: Native system scrcpy support for the Scrcpy screen mirroring tab'
+)
+makedepends=('git')
+source=("git+${url}.git")
+sha256sums=('SKIP')
+
+package() {
+  cd "$srcdir/xiaomi-recovery-to-fastboot"
+  local appdir="$pkgdir/usr/share/xiaomi-recovery-to-fastboot"
+
+  install -dm755 "$appdir"
+  install -Dm644 main.py "$appdir/main.py"
+  cp -r core ui locales "$appdir/"
+  find "$appdir" -name "__pycache__" -type d -exec rm -rf {} +
+
+  install -dm755 "$pkgdir/usr/bin"
+  cat > "$pkgdir/usr/bin/xiaomi-recovery-to-fastboot" <<'EOF'
+#!/usr/bin/env bash
+exec python3 /usr/share/xiaomi-recovery-to-fastboot/main.py "$@"
+EOF
+  chmod 755 "$pkgdir/usr/bin/xiaomi-recovery-to-fastboot"
+
+  install -Dm644 packaging/linux/xiaomi-recovery-to-fastboot.desktop \
+    "$pkgdir/usr/share/applications/xiaomi-recovery-to-fastboot.desktop"
+  install -Dm644 packaging/linux/xiaomi-recovery-to-fastboot.svg \
+    "$pkgdir/usr/share/icons/hicolor/scalable/apps/xiaomi-recovery-to-fastboot.svg"
+}

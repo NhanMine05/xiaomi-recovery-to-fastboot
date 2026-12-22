@@ -76,8 +76,8 @@ class ThemeTokens:
     log_error: str = "#F98088"
 
     # Fonts (UI sans for chrome/labels/headings, monospace strictly for technical data)
-    font_ui: str = '"Segoe UI Variable Text", "Segoe UI", "Inter", sans-serif'
-    font_mono: str = '"Cascadia Mono", "Consolas", monospace'
+    font_ui: str = '"Segoe UI Variable Text", "Segoe UI", "Inter", "Noto Sans", "DejaVu Sans", sans-serif'
+    font_mono: str = '"Cascadia Mono", "Consolas", "JetBrains Mono", "Noto Sans Mono", "DejaVu Sans Mono", monospace'
 
     # Spacing rhythm (4px/8px grid)
     space_xs: int = 4

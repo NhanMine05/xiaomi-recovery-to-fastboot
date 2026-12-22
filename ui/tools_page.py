@@ -22,8 +22,14 @@ from PySide6.QtWidgets import (
 from core.config_store import ConfigStore
 from core.driver_manager import DriverCheckResult
 from core.i18n import I18nManager
-from core.models import ToolStatus, format_bytes
-from core.tool_manager import ToolDownloadWorker, ToolManager
+from core.models import IS_WINDOWS, ToolStatus, format_bytes
+from core.tool_manager import (
+    LPMAKE_BIN,
+    PAYLOAD_DUMPER_BIN,
+    SCRCPY_BIN,
+    ToolDownloadWorker,
+    ToolManager,
+)
 from ui.icons import svg_icon, svg_pixmap
 from ui.theme import TOKENS as T
 from ui.widgets import LogConsole, StatusPill, escape_btn_text
@@ -111,11 +117,18 @@ class ToolsPage(QWidget):
         cards_lay.setSpacing(10)
 
         # Tool Panels (flat single-level panels, zero nested cards)
-        for key, title in (
-            ("payload_dumper", "payload-dumper-go.exe"),
-            ("platform_tools", "Android Platform-Tools (fastboot.exe + DLLs)"),
-            ("lpmake", "lpmake.exe"),
-        ):
+        tool_titles = (
+            ("payload_dumper", PAYLOAD_DUMPER_BIN),
+            (
+                "platform_tools",
+                "Android Platform-Tools (fastboot.exe + DLLs)"
+                if IS_WINDOWS
+                else "Android Platform-Tools (fastboot + adb)",
+            ),
+            ("lpmake", LPMAKE_BIN),
+            ("scrcpy", f"Scrcpy ({SCRCPY_BIN} + scrcpy-server)"),
+        )
+        for key, title in tool_titles:
             panel = QFrame()
             panel.setProperty("panel", True)
             p_lay = QVBoxLayout(panel)
@@ -293,6 +306,8 @@ class ToolsPage(QWidget):
         drv_lay.addWidget(self._drv_local_lbl)
 
         cards_lay.addWidget(drv_panel)
+        if not IS_WINDOWS:
+            drv_panel.setVisible(False)
         cards_lay.addStretch(1)
         cards_scroll.setWidget(cards_container)
 
@@ -316,7 +331,12 @@ class ToolsPage(QWidget):
             widgets["browse_btn"].setText(t("tools.override_btn"))
             widgets["reset_btn"].setText(t("tools.reset_override"))
             widgets["custom_pill"].set_state(t("tools.custom_badge"), "info")
-            req_key = "tools.required_super" if key == "lpmake" else "tools.required_core"
+            if key == "lpmake":
+                req_key = "tools.required_super"
+            elif key == "scrcpy":
+                req_key = "tools.required_scrcpy"
+            else:
+                req_key = "tools.required_core"
             widgets["req_lbl"].setText(t(req_key))
             if widgets["url_widgets"]:
                 url_lbl, _, url_save_btn = widgets["url_widgets"]
@@ -420,8 +440,8 @@ class ToolsPage(QWidget):
                 w["path_lbl"].setText(detail)
             else:
                 missing_any = True
-                variant = "warning" if key == "lpmake" else "danger"
-                icon = "alert_triangle" if key == "lpmake" else "x_circle"
+                variant = "warning" if key in ("lpmake", "scrcpy") else "danger"
+                icon = "alert_triangle" if key in ("lpmake", "scrcpy") else "x_circle"
                 w["status_pill"].set_state(t("common.missing"), variant, icon)
                 if status.path and status.missing_files:
                     w["path_lbl"].setText(
@@ -459,18 +479,31 @@ class ToolsPage(QWidget):
 
     def _browse_override(self, key: str) -> None:
         if key == "platform_tools":
+            pt_hint = "fastboot.exe & DLLs" if IS_WINDOWS else "fastboot & adb"
             folder = QFileDialog.getExistingDirectory(
-                self, "Select platform-tools folder (containing fastboot.exe & DLLs)"
+                self, f"Select platform-tools folder (containing {pt_hint})"
             )
             if folder:
                 self.config_store.settings.platform_tools_override = folder
                 self.config_store.save()
                 self._log_console.append_log("INFO", f"Custom Platform-Tools path set: {folder}")
                 self.refresh_statuses(probe_versions=True)
+        elif key == "scrcpy":
+            folder = QFileDialog.getExistingDirectory(
+                self, f"Select scrcpy folder (containing {SCRCPY_BIN} & scrcpy-server)"
+            )
+            if folder:
+                self.config_store.settings.scrcpy_override = folder
+                self.config_store.save()
+                self._log_console.append_log("INFO", f"Custom Scrcpy path set: {folder}")
+                self.refresh_statuses(probe_versions=True)
         else:
-            exe_label = "payload-dumper-go.exe" if key == "payload_dumper" else "lpmake.exe"
+            exe_label = PAYLOAD_DUMPER_BIN if key == "payload_dumper" else LPMAKE_BIN
+            file_filter = (
+                "Windows Executable (*.exe);;All Files (*.*)" if IS_WINDOWS else "All Files (*)"
+            )
             file_path, _ = QFileDialog.getOpenFileName(
-                self, f"Select {exe_label}", "", "Windows Executable (*.exe);;All Files (*.*)"
+                self, f"Select {exe_label}", "", file_filter
             )
             if file_path:
                 if key == "payload_dumper":
@@ -488,6 +521,8 @@ class ToolsPage(QWidget):
             self.config_store.settings.platform_tools_override = ""
         elif key == "lpmake":
             self.config_store.settings.lpmake_override = ""
+        elif key == "scrcpy":
+            self.config_store.settings.scrcpy_override = ""
         self.config_store.save()
         self._log_console.append_log("INFO", f"Reset custom path override for {key}.")
         self.refresh_statuses(probe_versions=True)

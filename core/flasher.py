@@ -15,6 +15,7 @@ from core.models import (
     ConversionMode,
     DEFAULT_LOGICAL_PARTITIONS,
     DeviceInfo,
+    EXE_SUFFIX,
     FlashMode,
     FlashPlan,
     FlashStep,
@@ -108,7 +109,7 @@ def inspect_fastboot_rom_folder(
             f"Folder '{rom_dir.name}' is not a valid Fastboot ROM (missing 'images/' directory)."
         )
 
-    bundled_fb = rom_dir / "platform-tools" / "fastboot.exe"
+    bundled_fb = rom_dir / "platform-tools" / f"fastboot{EXE_SUFFIX}"
     fastboot_exe = bundled_fb if bundled_fb.is_file() else fallback_fastboot_exe
 
     warnings: List[str] = []
@@ -150,14 +151,30 @@ def inspect_fastboot_rom_folder(
 
     # Fallback inspection when loading any external Fastboot ROM folder
     if not physical_parts and not logical_parts:
-        bat_candidate = rom_dir / "flash_all_except_data.bat"
-        if not bat_candidate.is_file():
-            bat_candidate = rom_dir / "flash_all.bat"
-        if bat_candidate.is_file():
-            bat_text = bat_candidate.read_text(encoding="utf-8", errors="replace")
-            if not allowed_codenames:
-                allowed_codenames = _parse_codenames_from_bat(bat_text)
-                codename = allowed_codenames[0] if allowed_codenames else ""
+        for script_name in (
+            "flash_all_except_data.bat",
+            "flash_all.bat",
+            "flash_all_except_data.sh",
+            "flash_all.sh",
+        ):
+            script_candidate = rom_dir / script_name
+            if script_candidate.is_file():
+                script_text = script_candidate.read_text(encoding="utf-8", errors="replace")
+                if not allowed_codenames:
+                    allowed_codenames = _parse_codenames_from_bat(script_text)
+                    if not allowed_codenames:
+                        # Also match Linux shell script codename checks (`"$ACTUAL_DEVICE" = "corot"` or `grep ... corot`)
+                        for m in re.finditer(
+                            r'ACTUAL_DEVICE"\s*=\s*"([a-zA-Z0-9_\-]+)"|product:\s*([a-zA-Z0-9_\-]+)',
+                            script_text,
+                            re.IGNORECASE,
+                        ):
+                            cand = m.group(1) or m.group(2)
+                            if cand and cand not in allowed_codenames:
+                                allowed_codenames.append(cand)
+                    codename = allowed_codenames[0] if allowed_codenames else ""
+                if allowed_codenames:
+                    break
 
         img_stems = sorted([p.stem for p in images_dir.glob("*.img")])
         if not img_stems:
@@ -599,7 +616,7 @@ class DirectFlashController(QObject):
             self._running = False
             msg = (
                 "Timed out waiting for device to enter fastbootd (60s). "
-                "Verify fastbootd USB drivers in Windows Device Manager."
+                "Verify USB drivers (Windows Device Manager) or udev permissions (Linux android-udev)."
             )
             self.log_message.emit("ERROR", msg)
             self.flash_finished.emit(False, msg)

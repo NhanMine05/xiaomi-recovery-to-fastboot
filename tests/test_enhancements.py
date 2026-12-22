@@ -42,7 +42,15 @@ from core.models import (
     is_modem_partition,
     parse_strict_super_size,
 )
-from core.tool_manager import ToolManager
+from core.tool_manager import (
+    LPMAKE_BIN,
+    PAYLOAD_DUMPER_BIN,
+    REQUIRED_PLATFORM_TOOLS_FILES,
+    ToolManager,
+)
+from core.models import IS_WINDOWS
+
+_FAKE_BIN_HEADER = b"MZ" if IS_WINDOWS else b"\x7fELF"
 from ui.convert_page import ConvertPage
 from ui.flash_page import FlashPage
 from ui.widgets import LogConsole
@@ -187,12 +195,12 @@ def test_convert_page_miflash_super_size_validation_ui_and_backend_guard(
     # Backend ConversionWorker guard rejects missing/invalid super size even if called directly
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(exist_ok=True)
-    (bin_dir / "payload-dumper-go.exe").write_bytes(b"MZ" + b"\x00" * 128)
-    (bin_dir / "lpmake.exe").write_bytes(b"MZ" + b"\x00" * 128)
+    (bin_dir / PAYLOAD_DUMPER_BIN).write_bytes(_FAKE_BIN_HEADER + b"\x00" * 128)
+    (bin_dir / LPMAKE_BIN).write_bytes(_FAKE_BIN_HEADER + b"\x00" * 128)
     pt = bin_dir / "platform-tools"
     pt.mkdir(exist_ok=True)
-    for f in ("fastboot.exe", "AdbWinApi.dll", "AdbWinUsbApi.dll"):
-        (pt / f).write_bytes(b"MZ" + b"\x00" * 128)
+    for f in REQUIRED_PLATFORM_TOOLS_FILES:
+        (pt / f).write_bytes(_FAKE_BIN_HEADER + b"\x00" * 128)
 
     rom = _make_sample_rom_info(tmp_path)
     bad_cfg = ConversionConfig(
@@ -252,11 +260,11 @@ def test_converter_skip_modem_and_boot_excludes_extraction_and_scripts(
 ) -> None:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    (bin_dir / "payload-dumper-go.exe").write_bytes(b"MZ" + b"\x00" * 128)
+    (bin_dir / PAYLOAD_DUMPER_BIN).write_bytes(_FAKE_BIN_HEADER + b"\x00" * 128)
     pt = bin_dir / "platform-tools"
     pt.mkdir()
-    for f in ("fastboot.exe", "AdbWinApi.dll", "AdbWinUsbApi.dll"):
-        (pt / f).write_bytes(b"MZ" + b"\x00" * 128)
+    for f in REQUIRED_PLATFORM_TOOLS_FILES:
+        (pt / f).write_bytes(_FAKE_BIN_HEADER + b"\x00" * 128)
 
     cfg_store = ConfigStore(tmp_path / "config.json")
     tool_mgr = ToolManager(cfg_store.settings, bin_dir=bin_dir)
@@ -505,8 +513,8 @@ def test_main_window_tab_switches_device_persistence_and_driver_banner_dismiss(
     monkeypatch.setattr(MainWindow, "_run_driver_check", lambda self: None)
     win = MainWindow()
     try:
-        # 6 pages: Convert, Flash, Quick Flash & Reboot, Vendor Boot No-AVB, Tools, Settings
-        assert win._stack.count() == 6
+        # 8 pages: Convert, Flash, Quick Flash & Reboot, ADB Debloater, Scrcpy, Vendor Boot No-AVB, Tools, Settings
+        assert win._stack.count() == 8
 
         # Missing drivers banner shows, and once dismissed does not re-show on empty device read
         missing = DriverCheckResult(qualcomm_installed=False, mediatek_installed=False)
@@ -541,8 +549,10 @@ def test_main_window_tab_switches_device_persistence_and_driver_banner_dismiss(
         assert win._flash_page._dev_vals["product"].text() == "myron"
         assert refresh_calls == []
 
-        # Switch through Quick Tools, Vendor Boot No-AVB, Tools, Settings, and toggle VI <-> EN cleanly
+        # Switch through Quick Tools, Debloater, Scrcpy, Vendor Boot No-AVB, Tools, Settings, and toggle VI <-> EN cleanly
         win.switch_page(win.PAGE_QUICK_TOOLS)
+        win.switch_page(win.PAGE_DEBLOAT)
+        win.switch_page(win.PAGE_SCRCPY)
         win.switch_page(win.PAGE_VENDOR_BOOT)
         win.switch_page(win.PAGE_TOOLS)
         win.switch_page(win.PAGE_SETTINGS)

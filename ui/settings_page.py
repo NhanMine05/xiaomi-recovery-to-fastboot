@@ -146,12 +146,19 @@ class SettingsPage(QWidget):
         self._url_lp_edit = QLineEdit(self.config_store.settings.lpmake_download_url)
         self._url_lp_edit.setProperty("mono", True)
 
+        self._url_scrcpy_lbl = QLabel()
+        self._url_scrcpy_lbl.setProperty("role", "metaKey")
+        self._url_scrcpy_edit = QLineEdit(self.config_store.settings.scrcpy_api_url)
+        self._url_scrcpy_edit.setProperty("mono", True)
+
         u_lay.addWidget(self._url_pd_lbl)
         u_lay.addWidget(self._url_pd_edit)
         u_lay.addWidget(self._url_pt_lbl)
         u_lay.addWidget(self._url_pt_edit)
         u_lay.addWidget(self._url_lp_lbl)
         u_lay.addWidget(self._url_lp_edit)
+        u_lay.addWidget(self._url_scrcpy_lbl)
+        u_lay.addWidget(self._url_scrcpy_edit)
 
         save_row = QHBoxLayout()
         self._save_btn = QPushButton()
@@ -235,6 +242,7 @@ class SettingsPage(QWidget):
         self._url_pd_lbl.setText(t("settings.url_pd_label"))
         self._url_pt_lbl.setText(t("settings.url_pt_label"))
         self._url_lp_lbl.setText(t("settings.url_lp_label"))
+        self._url_scrcpy_lbl.setText(t("settings.url_scrcpy_label"))
         self._save_btn.setText(t("settings.save_btn"))
         self._saved_pill.set_state(t("settings.saved_toast"), "success", "check_circle")
 
@@ -263,6 +271,7 @@ class SettingsPage(QWidget):
         s.payload_dumper_api_url = self._url_pd_edit.text().strip()
         s.platform_tools_url = self._url_pt_edit.text().strip()
         s.lpmake_download_url = self._url_lp_edit.text().strip()
+        s.scrcpy_api_url = self._url_scrcpy_edit.text().strip()
         self.config_store.save()
         self.settings_saved.emit()
 

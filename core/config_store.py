@@ -8,7 +8,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Dict
 
-from core.models import get_app_root
+from core.models import IS_WINDOWS, get_app_root
 
 
 LEGACY_DEAD_LPMAKE_URLS = (
@@ -16,14 +16,30 @@ LEGACY_DEAD_LPMAKE_URLS = (
     "https://api.github.com/repos/thka2016/lpunpack_and_lpmake_cmake/releases/latest",
 )
 
-DEFAULT_LPMAKE_URL = (
+DEFAULT_WINDOWS_LPMAKE_URL = (
     "https://raw.githubusercontent.com/Rprop/aosp15_partition_tools/main/windows_x86/lpmake.exe"
 )
+DEFAULT_LINUX_LPMAKE_URL = (
+    "https://raw.githubusercontent.com/Rprop/aosp15_partition_tools/main/linux_glibc_x86_64/lpmake"
+)
+DEFAULT_LPMAKE_URL = DEFAULT_WINDOWS_LPMAKE_URL if IS_WINDOWS else DEFAULT_LINUX_LPMAKE_URL
+
 DEFAULT_PAYLOAD_DUMPER_API_URL = (
     "https://api.github.com/repos/ssut/payload-dumper-go/releases/latest"
 )
-DEFAULT_PLATFORM_TOOLS_URL = (
+
+DEFAULT_WINDOWS_PLATFORM_TOOLS_URL = (
     "https://dl.google.com/android/repository/platform-tools-latest-windows.zip"
+)
+DEFAULT_LINUX_PLATFORM_TOOLS_URL = (
+    "https://dl.google.com/android/repository/platform-tools-latest-linux.zip"
+)
+DEFAULT_PLATFORM_TOOLS_URL = (
+    DEFAULT_WINDOWS_PLATFORM_TOOLS_URL if IS_WINDOWS else DEFAULT_LINUX_PLATFORM_TOOLS_URL
+)
+
+DEFAULT_SCRCPY_API_URL = (
+    "https://api.github.com/repos/Genymobile/scrcpy/releases/latest"
 )
 
 
@@ -36,9 +52,11 @@ class AppSettings:
     payload_dumper_override: str = ""
     platform_tools_override: str = ""
     lpmake_override: str = ""
+    scrcpy_override: str = ""
     lpmake_download_url: str = DEFAULT_LPMAKE_URL
     payload_dumper_api_url: str = DEFAULT_PAYLOAD_DUMPER_API_URL
     platform_tools_url: str = DEFAULT_PLATFORM_TOOLS_URL
+    scrcpy_api_url: str = DEFAULT_SCRCPY_API_URL
     last_rom_dir: str = ""
     last_converted_dir: str = ""
     extra: Dict[str, str] = field(default_factory=dict)
@@ -68,6 +86,11 @@ class ConfigStore:
                     data[key] = value
             if data.get("lpmake_download_url", "").strip() in LEGACY_DEAD_LPMAKE_URLS:
                 data["lpmake_download_url"] = DEFAULT_LPMAKE_URL
+            if not IS_WINDOWS:
+                if data.get("lpmake_download_url", "").strip() == DEFAULT_WINDOWS_LPMAKE_URL:
+                    data["lpmake_download_url"] = DEFAULT_LINUX_LPMAKE_URL
+                if data.get("platform_tools_url", "").strip() == DEFAULT_WINDOWS_PLATFORM_TOOLS_URL:
+                    data["platform_tools_url"] = DEFAULT_LINUX_PLATFORM_TOOLS_URL
             return AppSettings(**data)
         except Exception:
             return defaults

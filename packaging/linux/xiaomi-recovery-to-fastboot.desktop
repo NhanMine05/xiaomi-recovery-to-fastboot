@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Xiaomi Recovery-to-Fastboot Studio
+GenericName=Xiaomi ROM Converter & Fastboot Studio
+Comment=Convert Xiaomi Recovery ROMs to Fastboot, Direct Flash, ADB Debloat, Scrcpy & Vendor Boot No-AVB
+Exec=xiaomi-recovery-to-fastboot
+Icon=xiaomi-recovery-to-fastboot
+Terminal=false
+Categories=Utility;Development;System;
+Keywords=xiaomi;miui;hyperos;fastboot;adb;rom;scrcpy;debloat;
+StartupWMClass=xiaomi-recovery-to-fastboot

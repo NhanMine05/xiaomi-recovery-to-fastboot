@@ -6,7 +6,11 @@ import json
 from pathlib import Path
 
 from core.models import ConversionMode
-from core.script_generator import generate_flash_script, write_conversion_scripts
+from core.script_generator import (
+    generate_flash_script,
+    generate_linux_flash_script,
+    write_conversion_scripts,
+)
 
 
 def test_hybrid_flash_all_contains_codename_guard_fastbootd_and_wipe_never_lock() -> None:
@@ -141,10 +145,55 @@ def test_write_conversion_scripts_never_creates_flash_all_lock_bat(tmp_path: Pat
     manifest = json.loads(outputs["manifest"].read_text(encoding="utf-8"))
     assert "disable_avb" not in manifest
 
-    for key in ("flash_all", "flash_all_except_data"):
+    for key in ("flash_all", "flash_all_except_data", "flash_all_sh", "flash_all_except_data_sh"):
+        assert outputs[key].is_file()
         content = outputs[key].read_text(encoding="utf-8").lower()
         assert "--disable-verity" not in content
         assert "--disable-verification" not in content
         assert "oem lock" not in content
         assert "flashing lock" not in content
         assert "flash_all_lock" not in content
+    assert not (tmp_path / "flash_all_lock.sh").exists()
+
+
+def test_linux_flash_script_has_codename_guard_fastbootd_and_never_locks() -> None:
+    sh = generate_linux_flash_script(
+        codename="myron",
+        allowed_codenames=["myron", "myron_global"],
+        mode=ConversionMode.HYBRID_FASTBOOTD,
+        physical_partitions=["boot", "vendor_boot", "vbmeta"],
+        logical_partitions=["system", "vendor"],
+        wipe_data=True,
+        rom_version="OS2.0.10.0",
+    )
+    assert sh.startswith("#!/usr/bin/env bash\n")
+    assert "\r\n" not in sh
+    assert "getvar product" in sh
+    assert '"myron"' in sh and '"myron_global"' in sh
+    assert 'run_step "boot"' in sh
+    assert 'run_step "reboot fastboot"' in sh
+    assert 'run_step "system_a"' in sh
+    assert 'run_step "erase userdata"' in sh
+    low = sh.lower()
+    assert "oem lock" not in low
+    assert "flashing lock" not in low
+    assert "flash_all_lock" not in low
+
+
+def test_elf_and_pe_executable_validators(tmp_path: Path) -> None:
+    from core.tool_manager import is_valid_elf_executable, is_valid_pe_executable
+
+    elf_bin = tmp_path / "fastboot"
+    elf_bin.write_bytes(b"\x7fELF" + b"\x00" * 64)
+    assert is_valid_elf_executable(elf_bin) is True
+    assert is_valid_pe_executable(elf_bin) is False
+
+    pe_bin = tmp_path / "fastboot.exe"
+    pe_bin.write_bytes(b"MZ" + b"\x00" * 128)
+    assert is_valid_pe_executable(pe_bin) is True
+    assert is_valid_elf_executable(pe_bin) is False
+
+    bad_bin = tmp_path / "broken"
+    bad_bin.write_bytes(b"<html>404</html>")
+    assert is_valid_elf_executable(bad_bin) is False
+    assert is_valid_pe_executable(bad_bin) is False

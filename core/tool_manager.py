@@ -23,27 +23,52 @@ from core.config_store import (
     DEFAULT_LPMAKE_URL,
     DEFAULT_PAYLOAD_DUMPER_API_URL,
     DEFAULT_PLATFORM_TOOLS_URL,
+    DEFAULT_SCRCPY_API_URL,
 )
 from core.log_sanitizer import decode_subprocess_bytes
-from core.models import ToolStatus, get_bin_dir, get_subprocess_creation_flags
+from core.models import EXE_SUFFIX, IS_WINDOWS, ToolStatus, get_bin_dir, get_subprocess_creation_flags
 
+
+PAYLOAD_DUMPER_BIN = f"payload-dumper-go{EXE_SUFFIX}"
+FASTBOOT_BIN = f"fastboot{EXE_SUFFIX}"
+ADB_BIN = f"adb{EXE_SUFFIX}"
+LPMAKE_BIN = f"lpmake{EXE_SUFFIX}"
+SCRCPY_BIN = f"scrcpy{EXE_SUFFIX}"
 
 REQUIRED_PLATFORM_TOOLS_FILES = (
-    "fastboot.exe",
-    "AdbWinApi.dll",
-    "AdbWinUsbApi.dll",
+    ("fastboot.exe", "AdbWinApi.dll", "AdbWinUsbApi.dll")
+    if IS_WINDOWS
+    else ("fastboot",)
 )
 
 OPTIONAL_PLATFORM_TOOLS_FILES = (
-    "adb.exe",
-    "libwinpthread-1.dll",
-    "make_f2fs.exe",
-    "make_f2fs_casefold.exe",
-    "mke2fs.exe",
-    "mke2fs.conf",
+    (
+        "adb.exe",
+        "libwinpthread-1.dll",
+        "make_f2fs.exe",
+        "make_f2fs_casefold.exe",
+        "mke2fs.exe",
+        "mke2fs.conf",
+    )
+    if IS_WINDOWS
+    else (
+        "adb",
+        "make_f2fs",
+        "make_f2fs_casefold",
+        "mke2fs",
+        "mke2fs.conf",
+        "etc1tool",
+        "hprof-conv",
+        "sqlite3",
+    )
 )
 
-USER_AGENT = "XiaomiRecoveryToFastbootStudio/1.0 (+https://github.com)"
+REQUIRED_SCRCPY_FILES = (
+    SCRCPY_BIN,
+    "scrcpy-server",
+)
+
+USER_AGENT = "XiaomiRecoveryToFastbootStudio/1.2 (+https://github.com)"
 
 
 class ToolDownloadError(RuntimeError):
@@ -65,6 +90,34 @@ def is_valid_pe_executable(path: Path) -> bool:
         return False
 
 
+def is_valid_elf_executable(path: Path) -> bool:
+    """Verify file exists, is non-empty, and starts with Linux ELF or script shebang header."""
+    try:
+        if not path.is_file() or path.stat().st_size < 16:
+            return False
+        with path.open("rb") as fh:
+            magic = fh.read(4)
+            return magic == b"\x7fELF" or magic[:2] == b"#!"
+    except OSError:
+        return False
+
+
+def is_valid_executable(path: Path) -> bool:
+    """Verify file is a valid executable for the current host OS (PE on Windows, ELF/script on Linux)."""
+    return is_valid_pe_executable(path) if IS_WINDOWS else is_valid_elf_executable(path)
+
+
+def _ensure_executable(path: Path) -> None:
+    """Ensure POSIX executable permission bits are set on Linux/macOS binaries."""
+    if IS_WINDOWS or not path.is_file():
+        return
+    try:
+        mode = path.stat().st_mode
+        os.chmod(path, mode | 0o755)
+    except OSError:
+        pass
+
+
 def _probe_binary_version(exe: Path, args: List[str]) -> str:
     """Run a quick non-blocking version probe with short timeout."""
     try:
@@ -84,7 +137,7 @@ def _probe_binary_version(exe: Path, args: List[str]) -> str:
             low = clean.lower()
             if low.startswith("usage of ") or low.startswith("usage:"):
                 continue
-            if "version" in low or "fastboot" in low or "lpmake" in low:
+            if "version" in low or "fastboot" in low or "lpmake" in low or "scrcpy" in low:
                 clean = clean.split(" (http")[0].strip()
                 return clean[:96]
         return ""
@@ -102,7 +155,7 @@ class ToolManager:
 
     @property
     def default_payload_dumper_path(self) -> Path:
-        return self.bin_dir / "payload-dumper-go.exe"
+        return self.bin_dir / PAYLOAD_DUMPER_BIN
 
     @property
     def default_platform_tools_dir(self) -> Path:
@@ -110,7 +163,11 @@ class ToolManager:
 
     @property
     def default_lpmake_path(self) -> Path:
-        return self.bin_dir / "lpmake.exe"
+        return self.bin_dir / LPMAKE_BIN
+
+    @property
+    def default_scrcpy_dir(self) -> Path:
+        return self.bin_dir / "scrcpy"
 
     def resolve_payload_dumper(self) -> Tuple[Optional[Path], bool]:
         override = self.settings.payload_dumper_override.strip()
@@ -126,7 +183,7 @@ class ToolManager:
         override = self.settings.platform_tools_override.strip()
         if override:
             candidate = Path(override)
-            if candidate.is_file() and candidate.name.lower() == "fastboot.exe":
+            if candidate.is_file() and candidate.name.lower() in ("fastboot.exe", "fastboot"):
                 candidate = candidate.parent
             if candidate.is_dir():
                 missing = [
@@ -145,8 +202,8 @@ class ToolManager:
 
     def resolve_fastboot_exe(self) -> Optional[Path]:
         pt_dir, _, missing = self.resolve_platform_tools_dir()
-        if pt_dir and "fastboot.exe" not in missing:
-            return pt_dir / "fastboot.exe"
+        if pt_dir and FASTBOOT_BIN not in missing:
+            return pt_dir / FASTBOOT_BIN
         # Check system PATH as read-only fallback for device querying if user hasn't downloaded yet
         sys_fb = shutil.which("fastboot")
         if sys_fb:
@@ -155,8 +212,8 @@ class ToolManager:
 
     def resolve_adb_exe(self) -> Optional[Path]:
         pt_dir, _, _ = self.resolve_platform_tools_dir()
-        if pt_dir and (pt_dir / "adb.exe").is_file():
-            return pt_dir / "adb.exe"
+        if pt_dir and (pt_dir / ADB_BIN).is_file():
+            return pt_dir / ADB_BIN
         sys_adb = shutil.which("adb")
         if sys_adb:
             return Path(sys_adb)
@@ -171,6 +228,36 @@ class ToolManager:
         if self.default_lpmake_path.is_file():
             return self.default_lpmake_path, False
         return None, False
+
+    def resolve_scrcpy_dir(self) -> Tuple[Optional[Path], bool, List[str]]:
+        override = self.settings.scrcpy_override.strip()
+        if override:
+            candidate = Path(override)
+            if candidate.is_file() and candidate.name.lower() in ("scrcpy.exe", "scrcpy"):
+                candidate = candidate.parent
+            if candidate.is_dir():
+                missing = [
+                    f for f in REQUIRED_SCRCPY_FILES if not (candidate / f).is_file()
+                ]
+                return candidate, True, missing
+
+        default_dir = self.default_scrcpy_dir
+        if default_dir.is_dir():
+            missing = [
+                f for f in REQUIRED_SCRCPY_FILES if not (default_dir / f).is_file()
+            ]
+            return default_dir, False, missing
+
+        return None, False, list(REQUIRED_SCRCPY_FILES)
+
+    def resolve_scrcpy_exe(self) -> Optional[Path]:
+        sc_dir, _, missing = self.resolve_scrcpy_dir()
+        if sc_dir and SCRCPY_BIN not in missing:
+            return sc_dir / SCRCPY_BIN
+        sys_sc = shutil.which("scrcpy")
+        if sys_sc:
+            return Path(sys_sc)
+        return None
 
     def find_system_platform_tools_dir(self) -> Optional[Path]:
         """Locate platform-tools on system PATH if present (for optional quick import)."""
@@ -189,18 +276,18 @@ class ToolManager:
         pd_ver = _probe_binary_version(pd_path, ["-h"]) if (probe_versions and pd_path) else ""
         statuses["payload_dumper"] = ToolStatus(
             key="payload_dumper",
-            display_name="payload-dumper-go.exe",
-            found=pd_path is not None and is_valid_pe_executable(pd_path),
+            display_name=PAYLOAD_DUMPER_BIN,
+            found=pd_path is not None and is_valid_executable(pd_path),
             path=pd_path,
             is_custom_override=pd_custom,
             version_info=pd_ver,
-            missing_files=[] if pd_path else ["payload-dumper-go.exe"],
+            missing_files=[] if pd_path else [PAYLOAD_DUMPER_BIN],
             required_for="core",
             download_url=self.settings.payload_dumper_api_url or DEFAULT_PAYLOAD_DUMPER_API_URL,
         )
 
         pt_dir, pt_custom, pt_missing = self.resolve_platform_tools_dir()
-        fb_exe = (pt_dir / "fastboot.exe") if (pt_dir and "fastboot.exe" not in pt_missing) else None
+        fb_exe = (pt_dir / FASTBOOT_BIN) if (pt_dir and FASTBOOT_BIN not in pt_missing) else None
         pt_ver = (
             _probe_binary_version(fb_exe, ["--version"])
             if (probe_versions and fb_exe)
@@ -222,14 +309,38 @@ class ToolManager:
         lp_ver = _probe_binary_version(lp_path, ["--help"]) if (probe_versions and lp_path) else ""
         statuses["lpmake"] = ToolStatus(
             key="lpmake",
-            display_name="lpmake.exe",
-            found=lp_path is not None and is_valid_pe_executable(lp_path),
+            display_name=LPMAKE_BIN,
+            found=lp_path is not None and is_valid_executable(lp_path),
             path=lp_path,
             is_custom_override=lp_custom,
             version_info=lp_ver,
-            missing_files=[] if lp_path else ["lpmake.exe"],
+            missing_files=[] if lp_path else [LPMAKE_BIN],
             required_for="super_mode",
             download_url=self.settings.lpmake_download_url or DEFAULT_LPMAKE_URL,
+        )
+
+        sc_dir, sc_custom, sc_missing = self.resolve_scrcpy_dir()
+        sc_exe = (sc_dir / SCRCPY_BIN) if (sc_dir and SCRCPY_BIN not in sc_missing) else None
+        sc_ver = (
+            _probe_binary_version(sc_exe, ["--version"])
+            if (probe_versions and sc_exe)
+            else ""
+        )
+        statuses["scrcpy"] = ToolStatus(
+            key="scrcpy",
+            display_name="scrcpy",
+            found=(
+                sc_dir is not None
+                and len(sc_missing) == 0
+                and sc_exe is not None
+                and is_valid_executable(sc_exe)
+            ),
+            path=sc_dir,
+            is_custom_override=sc_custom,
+            version_info=sc_ver,
+            missing_files=sc_missing,
+            required_for="scrcpy",
+            download_url=self.settings.scrcpy_api_url or DEFAULT_SCRCPY_API_URL,
         )
 
         return statuses
@@ -244,7 +355,10 @@ class ToolManager:
         for name in REQUIRED_PLATFORM_TOOLS_FILES + OPTIONAL_PLATFORM_TOOLS_FILES:
             src_file = src_dir / name
             if src_file.is_file():
-                shutil.copy2(src_file, dest_dir / name)
+                dst = dest_dir / name
+                shutil.copy2(src_file, dst)
+                if not name.endswith(".conf"):
+                    _ensure_executable(dst)
         return dest_dir
 
     def download_tool(
@@ -266,6 +380,9 @@ class ToolManager:
         if tool_key == "lpmake":
             url = self.settings.lpmake_download_url.strip() or DEFAULT_LPMAKE_URL
             return self._download_lpmake(url, progress_cb, log_cb, cancel_event)
+        if tool_key == "scrcpy":
+            url = self.settings.scrcpy_api_url.strip() or DEFAULT_SCRCPY_API_URL
+            return self._download_scrcpy(url, progress_cb, log_cb, cancel_event)
         raise ToolDownloadError(f"Unknown tool key: {tool_key}")
 
     def _emit_log(self, log_cb: Optional[Callable[[str, str], None]], level: str, msg: str) -> None:
@@ -363,16 +480,22 @@ class ToolManager:
                 break
 
         if not chosen:
-            # Fallback: any asset containing windows or .exe/.zip
+            # Fallback: OS-appropriate release asset
             for asset in assets:
                 name = str(asset.get("name", "")).lower()
-                if "win" in name or name.endswith(".exe") or name.endswith(".zip"):
-                    chosen = asset
-                    break
+                if IS_WINDOWS:
+                    if "win" in name or name.endswith(".exe") or name.endswith(".zip"):
+                        chosen = asset
+                        break
+                else:
+                    if "linux" in name and ("amd64" in name or "x86_64" in name or "64" in name):
+                        chosen = asset
+                        break
 
         if not chosen:
+            os_label = "Windows" if IS_WINDOWS else "Linux x86_64"
             raise ToolDownloadError(
-                f"No compatible Windows release asset found in {release.get('tag_name', 'latest')}."
+                f"No compatible {os_label} release asset found in {release.get('tag_name', 'latest')}."
             )
 
         asset_name = str(chosen["name"])
@@ -382,7 +505,7 @@ class ToolManager:
         expected_sha: Optional[str] = None
         for asset in assets:
             name = str(asset.get("name", "")).lower()
-            if "checksum" in name or name.endswith(".sha256") or name.endswith("sha256.txt"):
+            if "checksum" in name or "sha256" in name or name.endswith(".sha256"):
                 try:
                     req = urllib.request.Request(
                         str(asset["browser_download_url"]),
@@ -409,13 +532,18 @@ class ToolManager:
         dest_exe: Path,
         log_cb: Optional[Callable[[str, str], None]],
     ) -> Path:
-        """Extract a target .exe safely from .zip, .tar.gz/.tgz, or direct .exe download."""
+        """Extract a target executable safely from .zip, .tar.gz/.tgz, or direct binary download."""
         lower_name = archive_path.name.lower()
 
-        if lower_name.endswith(".exe"):
-            if not is_valid_pe_executable(archive_path):
-                raise ToolDownloadError(f"Downloaded file is not a valid Windows executable: {archive_path.name}")
+        is_archive = lower_name.endswith((".zip", ".tar.gz", ".tgz"))
+        if not is_archive:
+            if not is_valid_executable(archive_path):
+                os_label = "Windows PE" if IS_WINDOWS else "Linux ELF"
+                raise ToolDownloadError(
+                    f"Downloaded file is not a valid {os_label} executable: {archive_path.name}"
+                )
             shutil.copy2(archive_path, dest_exe)
+            _ensure_executable(dest_exe)
             return dest_exe
 
         with tempfile.TemporaryDirectory(prefix="xrf_extract_") as tmp:
@@ -437,7 +565,7 @@ class ToolManager:
                             with zf.open(info, "r") as src, out_path.open("wb") as dst:
                                 shutil.copyfileobj(src, dst)
                             extracted_candidate = out_path
-                        elif base_low.endswith(".dll"):
+                        elif IS_WINDOWS and base_low.endswith(".dll"):
                             dll_out = dest_exe.parent / base
                             with zf.open(info, "r") as src, dll_out.open("wb") as dst:
                                 shutil.copyfileobj(src, dst)
@@ -456,7 +584,7 @@ class ToolManager:
                                 with src, out_path.open("wb") as dst:
                                     shutil.copyfileobj(src, dst)
                                 extracted_candidate = out_path
-                        elif base_low.endswith(".dll"):
+                        elif IS_WINDOWS and base_low.endswith(".dll"):
                             src = tf.extractfile(member)
                             if src is not None:
                                 with src, (dest_exe.parent / base).open("wb") as dst:
@@ -464,13 +592,15 @@ class ToolManager:
             else:
                 raise ToolDownloadError(f"Unsupported archive format: {archive_path.name}")
 
-            if not extracted_candidate or not is_valid_pe_executable(extracted_candidate):
+            if not extracted_candidate or not is_valid_executable(extracted_candidate):
                 raise ToolDownloadError(
                     f"Could not find a valid {binary_name} inside {archive_path.name}."
                 )
 
-            self._emit_log(log_cb, "OK", f"Verified Windows PE executable: {binary_name}")
+            bin_kind = "Windows PE" if IS_WINDOWS else "Linux ELF"
+            self._emit_log(log_cb, "OK", f"Verified {bin_kind} executable: {binary_name}")
             shutil.copy2(extracted_candidate, dest_exe)
+            _ensure_executable(dest_exe)
             return dest_exe
 
     def _download_payload_dumper(
@@ -482,9 +612,14 @@ class ToolManager:
     ) -> Path:
         expected_sha: Optional[str] = None
         if "api.github.com" in url:
+            patterns = (
+                ("windows amd64 .tar.gz", "windows amd64 .zip", "windows_amd64", "windows x86_64")
+                if IS_WINDOWS
+                else ("linux_amd64.tar.gz", "linux amd64 .tar.gz", "linux_amd64", "linux x86_64")
+            )
             asset_name, dl_url, expected_sha = self._resolve_github_release_asset(
                 url,
-                ("windows amd64 .tar.gz", "windows amd64 .zip", "windows_amd64", "windows x86_64"),
+                patterns,
                 log_cb,
                 cancel_event,
             )
@@ -504,9 +639,9 @@ class ToolManager:
             if expected_sha:
                 self._emit_log(log_cb, "OK", f"SHA-256 verified: {actual_sha[:16]}...")
             dest = self._extract_single_binary(
-                archive_path, "payload-dumper-go.exe", self.default_payload_dumper_path, log_cb
+                archive_path, PAYLOAD_DUMPER_BIN, self.default_payload_dumper_path, log_cb
             )
-            self._emit_log(log_cb, "OK", f"Installed payload-dumper-go.exe -> {dest}")
+            self._emit_log(log_cb, "OK", f"Installed {PAYLOAD_DUMPER_BIN} -> {dest}")
             return dest
 
     def _download_platform_tools(
@@ -517,7 +652,8 @@ class ToolManager:
         cancel_event: Optional[threading.Event],
     ) -> Path:
         with tempfile.TemporaryDirectory(prefix="xrf_pt_") as tmp:
-            archive_path = Path(tmp) / "platform-tools-latest-windows.zip"
+            zip_name = "platform-tools-latest-windows.zip" if IS_WINDOWS else "platform-tools-latest-linux.zip"
+            archive_path = Path(tmp) / zip_name
             self._emit_log(log_cb, "INFO", f"Downloading Android Platform-Tools from {url}")
             self._stream_download(url, archive_path, progress_cb, cancel_event)
 
@@ -541,14 +677,16 @@ class ToolManager:
                         out_file = dest_dir / wanted[base]
                         with zf.open(info, "r") as src, out_file.open("wb") as dst:
                             shutil.copyfileobj(src, dst)
+                        if not wanted[base].endswith(".conf"):
+                            _ensure_executable(out_file)
 
             missing = [f for f in REQUIRED_PLATFORM_TOOLS_FILES if not (dest_dir / f).is_file()]
             if missing:
                 raise ToolDownloadError(
                     f"Extracted platform-tools archive is missing required files: {', '.join(missing)}"
                 )
-            if not is_valid_pe_executable(dest_dir / "fastboot.exe"):
-                raise ToolDownloadError("Extracted fastboot.exe failed PE integrity check.")
+            if not is_valid_executable(dest_dir / FASTBOOT_BIN):
+                raise ToolDownloadError(f"Extracted {FASTBOOT_BIN} failed executable integrity check.")
 
             self._emit_log(log_cb, "OK", f"Installed Android Platform-Tools -> {dest_dir}")
             return dest_dir
@@ -570,16 +708,20 @@ class ToolManager:
             if not assets:
                 raise ToolDownloadError(f"No release assets found at {url}")
 
-            # Prefer exact lpmake.exe or windows lpmake archive
             chosen = None
             for asset in assets:
-                if str(asset.get("name", "")).lower() == "lpmake.exe":
+                if str(asset.get("name", "")).lower() == LPMAKE_BIN.lower():
                     chosen = asset
                     break
             if not chosen:
+                patterns = (
+                    ("lpmake win .zip", "lpmake windows .zip", "lpmake .zip", "win .zip", "lpmake .exe")
+                    if IS_WINDOWS
+                    else ("lpmake linux", "linux x86_64", "linux amd64")
+                )
                 asset_name, dl_url, expected_sha = self._resolve_github_release_asset(
                     url,
-                    ("lpmake win .zip", "lpmake windows .zip", "lpmake .zip", "win .zip", "lpmake .exe"),
+                    patterns,
                     log_cb,
                     cancel_event,
                 )
@@ -587,14 +729,14 @@ class ToolManager:
                 asset_name = str(chosen["name"])
                 dl_url = str(chosen["browser_download_url"])
 
-            # Also collect companion runtime DLLs (e.g. cygwin1.dll) shipped in the same release
-            for asset in assets:
-                a_name = str(asset.get("name", ""))
-                if a_name.lower().endswith(".dll"):
-                    companion_dlls.append((a_name, str(asset["browser_download_url"])))
+            if IS_WINDOWS:
+                for asset in assets:
+                    a_name = str(asset.get("name", ""))
+                    if a_name.lower().endswith(".dll"):
+                        companion_dlls.append((a_name, str(asset["browser_download_url"])))
         else:
             dl_url = url
-            asset_name = Path(url.split("?")[0]).name or "lpmake.exe"
+            asset_name = Path(url.split("?")[0]).name or LPMAKE_BIN
 
         with tempfile.TemporaryDirectory(prefix="xrf_lp_") as tmp:
             archive_path = Path(tmp) / asset_name
@@ -603,10 +745,9 @@ class ToolManager:
             if expected_sha and actual_sha.lower() != expected_sha.lower():
                 raise ToolDownloadError(f"SHA-256 verification failed for {asset_name}.")
             dest = self._extract_single_binary(
-                archive_path, "lpmake.exe", self.default_lpmake_path, log_cb
+                archive_path, LPMAKE_BIN, self.default_lpmake_path, log_cb
             )
 
-            # Download any companion runtime DLLs next to lpmake.exe
             for dll_name, dll_url in companion_dlls:
                 dll_tmp = Path(tmp) / dll_name
                 self._emit_log(log_cb, "INFO", f"Downloading companion runtime {dll_name}...")
@@ -616,8 +757,100 @@ class ToolManager:
                 shutil.copy2(dll_tmp, self.bin_dir / dll_name)
                 self._emit_log(log_cb, "OK", f"Installed companion runtime -> {self.bin_dir / dll_name}")
 
-            self._emit_log(log_cb, "OK", f"Installed lpmake.exe -> {dest}")
+            self._emit_log(log_cb, "OK", f"Installed {LPMAKE_BIN} -> {dest}")
             return dest
+
+    def _download_scrcpy(
+        self,
+        url: str,
+        progress_cb: Optional[Callable[[int, int, str], None]],
+        log_cb: Optional[Callable[[str, str], None]],
+        cancel_event: Optional[threading.Event],
+    ) -> Path:
+        expected_sha: Optional[str] = None
+        if "api.github.com" in url:
+            patterns = (
+                ("scrcpy win64 .zip", "win64 .zip", "win32 .zip")
+                if IS_WINDOWS
+                else ("scrcpy linux x86_64 .tar.gz", "linux-x86_64 .tar.gz", "linux x86_64")
+            )
+            asset_name, dl_url, expected_sha = self._resolve_github_release_asset(
+                url,
+                patterns,
+                log_cb,
+                cancel_event,
+            )
+        else:
+            dl_url = url
+            default_name = "scrcpy-win64.zip" if IS_WINDOWS else "scrcpy-linux-x86_64.tar.gz"
+            asset_name = Path(url.split("?")[0]).name or default_name
+
+        with tempfile.TemporaryDirectory(prefix="xrf_scrcpy_") as tmp:
+            archive_path = Path(tmp) / asset_name
+            self._emit_log(log_cb, "INFO", f"Downloading {asset_name} from {dl_url}")
+            actual_sha = self._stream_download(dl_url, archive_path, progress_cb, cancel_event)
+            if expected_sha and actual_sha.lower() != expected_sha.lower():
+                raise ToolDownloadError(
+                    f"SHA-256 integrity check failed for {asset_name} "
+                    f"(expected {expected_sha[:12]}..., got {actual_sha[:12]}...)."
+                )
+            if expected_sha:
+                self._emit_log(log_cb, "OK", f"SHA-256 verified: {actual_sha[:16]}...")
+
+            self._emit_log(log_cb, "INFO", "Verifying and extracting scrcpy archive...")
+            stage_dir = Path(tmp) / "extracted"
+            stage_dir.mkdir(parents=True, exist_ok=True)
+            lower_asset = archive_path.name.lower()
+
+            if lower_asset.endswith(".zip"):
+                with zipfile.ZipFile(archive_path, "r") as zf:
+                    bad = zf.testzip()
+                    if bad is not None:
+                        raise ToolDownloadError(f"Corrupt scrcpy ZIP archive (CRC failure on {bad}).")
+                    for info in zf.infolist():
+                        if info.is_dir():
+                            continue
+                        base = Path(info.filename).name
+                        if not base:
+                            continue
+                        out_file = stage_dir / base
+                        with zf.open(info, "r") as src, out_file.open("wb") as dst:
+                            shutil.copyfileobj(src, dst)
+            elif lower_asset.endswith((".tar.gz", ".tgz")):
+                with tarfile.open(archive_path, "r:gz") as tf:
+                    for member in tf.getmembers():
+                        if not member.isfile():
+                            continue
+                        base = Path(member.name).name
+                        if not base:
+                            continue
+                        src = tf.extractfile(member)
+                        if src is not None:
+                            out_file = stage_dir / base
+                            with src, out_file.open("wb") as dst:
+                                shutil.copyfileobj(src, dst)
+            else:
+                raise ToolDownloadError(f"Unsupported scrcpy archive format: {archive_path.name}")
+
+            missing = [f for f in REQUIRED_SCRCPY_FILES if not (stage_dir / f).is_file()]
+            if missing:
+                raise ToolDownloadError(
+                    f"Extracted scrcpy archive is missing required files: {', '.join(missing)}"
+                )
+            if not is_valid_executable(stage_dir / SCRCPY_BIN):
+                raise ToolDownloadError(f"Extracted {SCRCPY_BIN} failed executable integrity check.")
+
+            dest_dir = self.default_scrcpy_dir
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            for item in stage_dir.iterdir():
+                if item.is_file():
+                    dst = dest_dir / item.name
+                    shutil.copy2(item, dst)
+                    if item.name in (SCRCPY_BIN, ADB_BIN, "adb"):
+                        _ensure_executable(dst)
+
+            self._emit_log(log_cb, "OK", f"Installed scrcpy -> {dest_dir}")
+            return dest_dir
 
 
 class ToolDownloadWorker(QThread):

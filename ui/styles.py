@@ -504,6 +504,24 @@ QTableWidget::item:selected {{
     color: {T.text_primary};
 }}
 
+QTableWidget::indicator {{
+    width: 16px;
+    height: 16px;
+    border-radius: 4px;
+    border: 1px solid {T.border_strong};
+    background-color: {T.well_bg};
+}}
+
+QTableWidget::indicator:hover {{
+    border-color: {T.accent};
+}}
+
+QTableWidget::indicator:checked {{
+    background-color: {T.accent};
+    border-color: {T.accent};
+    image: url("{check_svg}");
+}}
+
 QHeaderView::section {{
     background-color: {T.panel_bg};
     color: {T.text_secondary};

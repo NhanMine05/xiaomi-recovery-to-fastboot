@@ -12,7 +12,11 @@ from typing import Dict, List, Optional
 
 
 APP_NAME = "Xiaomi Recovery-to-Fastboot Studio"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.0"
+
+IS_WINDOWS = os.name == "nt"
+IS_LINUX = sys.platform.startswith("linux")
+EXE_SUFFIX = ".exe" if IS_WINDOWS else ""
 
 # Fallback logical partition names when dynamic_partitions_info.txt is missing or empty.
 DEFAULT_LOGICAL_PARTITIONS: frozenset[str] = frozenset(
@@ -88,11 +92,33 @@ class SlotTarget(str, Enum):
     BOTH = "both"
 
 
+def _get_xdg_data_dir() -> Path:
+    """Return per-user writable data directory on Linux/POSIX (respects XDG_DATA_HOME)."""
+    base = Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share"))
+    target = base / "xiaomi-recovery-to-fastboot"
+    target.mkdir(parents=True, exist_ok=True)
+    return target
+
+
+def _is_dir_writable(path: Path) -> bool:
+    try:
+        return path.is_dir() and os.access(path, os.W_OK)
+    except OSError:
+        return False
+
+
 def get_app_root() -> Path:
-    """Return writable base directory (beside .exe when frozen, project root in dev)."""
+    """Return writable base directory (beside binary when writable, else XDG user data dir on Linux)."""
     if getattr(sys, "frozen", False):
-        return Path(sys.executable).resolve().parent
-    return Path(__file__).resolve().parent.parent
+        exe_dir = Path(sys.executable).resolve().parent
+        if IS_WINDOWS or _is_dir_writable(exe_dir):
+            return exe_dir
+        return _get_xdg_data_dir()
+
+    src_root = Path(__file__).resolve().parent.parent
+    if IS_WINDOWS or _is_dir_writable(src_root):
+        return src_root
+    return _get_xdg_data_dir()
 
 
 def get_resource_path(*parts: str) -> Path:
@@ -102,6 +128,9 @@ def get_resource_path(*parts: str) -> Path:
         candidate = base.joinpath(*parts)
         if candidate.exists():
             return candidate
+    src_candidate = Path(__file__).resolve().parent.parent.joinpath(*parts)
+    if src_candidate.exists():
+        return src_candidate
     return get_app_root().joinpath(*parts)
 
 

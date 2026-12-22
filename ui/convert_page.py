@@ -7,8 +7,8 @@ import re
 from pathlib import Path
 from typing import Dict, List, Optional
 
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QColor, QFont
+from PySide6.QtCore import Qt, QUrl, Signal
+from PySide6.QtGui import QColor, QDesktopServices, QFont
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
@@ -1402,4 +1402,4 @@ class ConvertPage(QWidget):
 
     def _on_open_output_folder(self) -> None:
         if self._last_output_dir and Path(self._last_output_dir).exists():
-            os.startfile(self._last_output_dir)  # type: ignore[attr-defined]
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(self._last_output_dir).resolve())))

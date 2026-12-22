@@ -30,12 +30,14 @@ from core.driver_manager import (
     discover_local_driver_packages,
 )
 from core.i18n import I18nManager
-from core.models import APP_NAME, DeviceInfo, RebootTarget, ToolStatus
+from core.models import APP_NAME, DeviceInfo, IS_WINDOWS, RebootTarget, ToolStatus
 from core.tool_manager import ToolManager
 from ui.convert_page import ConvertPage
+from ui.debloat_page import DebloatPage
 from ui.flash_page import FlashPage
 from ui.icons import svg_icon, svg_pixmap
 from ui.quick_tools_page import QuickToolsPage
+from ui.scrcpy_page import ScrcpyPage
 from ui.settings_page import SettingsPage
 from ui.theme import TOKENS as T
 from ui.tools_page import ToolsPage
@@ -49,14 +51,18 @@ class MainWindow(QMainWindow):
     PAGE_CONVERT = 0
     PAGE_FLASH = 1
     PAGE_QUICK_TOOLS = 2
-    PAGE_VENDOR_BOOT = 3
-    PAGE_TOOLS = 4
-    PAGE_SETTINGS = 5
+    PAGE_DEBLOAT = 3
+    PAGE_SCRCPY = 4
+    PAGE_VENDOR_BOOT = 5
+    PAGE_TOOLS = 6
+    PAGE_SETTINGS = 7
 
     PAGE_TITLES = (
         "convert.page_title",
         "flash.page_title",
         "quick.page_title",
+        "debloat.page_title",
+        "scrcpy.page_title",
         "vendor_boot.page_title",
         "tools.page_title",
         "settings.page_title",
@@ -87,12 +93,13 @@ class MainWindow(QMainWindow):
         self._retranslate_all()
         self._tools_page.refresh_statuses(probe_versions=False)
 
-        # Run non-blocking Qualcomm & MediaTek USB driver check shortly after startup
+        # Run non-blocking Qualcomm & MediaTek USB driver check shortly after startup (Windows only)
         self._startup_driver_timer = QTimer(self)
         self._startup_driver_timer.setSingleShot(True)
         self._startup_driver_timer.setInterval(350)
         self._startup_driver_timer.timeout.connect(self._run_driver_check)
-        self._startup_driver_timer.start()
+        if IS_WINDOWS:
+            self._startup_driver_timer.start()
 
     def _build_ui(self) -> None:
         central = QWidget()
@@ -140,6 +147,8 @@ class MainWindow(QMainWindow):
             ("convert", "nav.convert"),
             ("flash", "nav.flash"),
             ("power", "nav.quick_tools"),
+            ("sparkles", "nav.debloat"),
+            ("monitor", "nav.scrcpy"),
             ("shield_off", "nav.vendor_boot"),
             ("tools", "nav.tools"),
             ("settings", "nav.settings"),
@@ -262,6 +271,12 @@ class MainWindow(QMainWindow):
         self._quick_tools_page = QuickToolsPage(
             self.i18n, self.tool_manager, device_store=self.device_store
         )
+        self._debloat_page = DebloatPage(
+            self.i18n, self.tool_manager, device_store=self.device_store
+        )
+        self._scrcpy_page = ScrcpyPage(
+            self.i18n, self.tool_manager, device_store=self.device_store
+        )
         self._vendor_boot_page = VendorBootPage(self.i18n)
         self._tools_page = ToolsPage(self.i18n, self.config_store, self.tool_manager)
         self._settings_page = SettingsPage(self.i18n, self.config_store)
@@ -269,6 +284,8 @@ class MainWindow(QMainWindow):
         self._stack.addWidget(self._convert_page)
         self._stack.addWidget(self._flash_page)
         self._stack.addWidget(self._quick_tools_page)
+        self._stack.addWidget(self._debloat_page)
+        self._stack.addWidget(self._scrcpy_page)
         self._stack.addWidget(self._vendor_boot_page)
         self._stack.addWidget(self._tools_page)
         self._stack.addWidget(self._settings_page)
@@ -284,6 +301,17 @@ class MainWindow(QMainWindow):
             lambda: self._quick_tools_page.trigger_reboot(RebootTarget.BOOTLOADER)
         )
         self._quick_tools_page.request_device_read.connect(self.read_connected_device)
+        self._debloat_page.request_device_read.connect(self.read_connected_device)
+        self._debloat_page.request_reboot_to_system.connect(
+            lambda: self._quick_tools_page.trigger_reboot(RebootTarget.SYSTEM)
+        )
+        self._scrcpy_page.request_device_read.connect(self.read_connected_device)
+        self._scrcpy_page.request_reboot_to_system.connect(
+            lambda: self._quick_tools_page.trigger_reboot(RebootTarget.SYSTEM)
+        )
+        self._scrcpy_page.scrcpy_downloaded.connect(
+            lambda: self._tools_page.refresh_statuses(probe_versions=True)
+        )
         self._tools_page.tools_updated.connect(self._on_tools_updated)
         self._tools_page.check_drivers_requested.connect(self._run_driver_check)
         self._tools_page.install_drivers_requested.connect(self._on_install_drivers_requested)
@@ -325,6 +353,18 @@ class MainWindow(QMainWindow):
                 self.tool_manager.resolve_fastboot_exe(),
                 adb_exe=self.tool_manager.resolve_adb_exe(),
             )
+        elif index == self.PAGE_DEBLOAT:
+            self._debloat_page.sync_from_device_store(auto_scan_if_empty=True)
+            self.device_store.ensure_loaded(
+                self.tool_manager.resolve_fastboot_exe(),
+                adb_exe=self.tool_manager.resolve_adb_exe(),
+            )
+        elif index == self.PAGE_SCRCPY:
+            self._scrcpy_page.sync_from_device_store()
+            self.device_store.ensure_loaded(
+                self.tool_manager.resolve_fastboot_exe(),
+                adb_exe=self.tool_manager.resolve_adb_exe(),
+            )
 
     def _set_language(self, lang: str) -> None:
         self.config_store.settings.language = lang
@@ -346,6 +386,8 @@ class MainWindow(QMainWindow):
             "nav.convert",
             "nav.flash",
             "nav.quick_tools",
+            "nav.debloat",
+            "nav.scrcpy",
             "nav.vendor_boot",
             "nav.tools",
             "nav.settings",
@@ -372,6 +414,8 @@ class MainWindow(QMainWindow):
         self._convert_page.retranslate()
         self._flash_page.retranslate()
         self._quick_tools_page.retranslate()
+        self._debloat_page.retranslate()
+        self._scrcpy_page.retranslate()
         self._vendor_boot_page.retranslate()
         self._tools_page.retranslate()
         self._settings_page.retranslate()
@@ -386,6 +430,7 @@ class MainWindow(QMainWindow):
         if self._missing_core_tools:
             tools_label = f"{tools_label}  •"
         self._nav_buttons[self.PAGE_TOOLS].setText(tools_label)
+        self._scrcpy_page.refresh_tool_status()
         self._settings_page.sync_urls_from_settings()
 
     def _open_converted_in_flash(self, output_dir: str) -> None:
@@ -407,9 +452,9 @@ class MainWindow(QMainWindow):
 
     def _on_device_changed(self, info: Optional[DeviceInfo]) -> None:
         self._refresh_device_pill()
-        # If no Fastboot device was detected and driver status hasn't confirmed all installed,
+        # On Windows: if no device was detected and driver status hasn't confirmed all installed,
         # trigger a lightweight background driver check (respecting session dismissal).
-        if (info is None or not info.is_connected) and not self._driver_banner_dismissed:
+        if IS_WINDOWS and (info is None or not info.is_connected) and not self._driver_banner_dismissed:
             if self._driver_status is None:
                 self._run_driver_check()
             elif not self._driver_status.all_required_installed:
@@ -576,6 +621,8 @@ class MainWindow(QMainWindow):
             self._convert_page.is_busy()
             or self._flash_page.is_busy()
             or self._quick_tools_page.is_busy()
+            or self._debloat_page.is_busy()
+            or self._scrcpy_page.is_busy()
             or self._vendor_boot_page.is_busy()
             or self._tools_page.is_busy()
         )
@@ -591,6 +638,8 @@ class MainWindow(QMainWindow):
                 event.ignore()
                 return
             self._convert_page.cancel_active_jobs()
+            self._debloat_page.cancel_active_jobs()
+            self._scrcpy_page.cancel_active_jobs()
             self._tools_page.cancel_active_jobs()
         if self._driver_check_worker and self._driver_check_worker.isRunning():
             self._driver_check_worker.wait(1500)

@@ -1,10 +1,12 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller spec for Xiaomi Recovery-to-Fastboot Studio (standalone Windows .exe)."""
+"""Cross-platform PyInstaller spec for Xiaomi Recovery-to-Fastboot Studio (Windows .exe & Linux ELF)."""
 
+import sys
 from pathlib import Path
 
 block_cipher = None
 project_root = Path(SPECPATH)
+is_windows = sys.platform.startswith("win")
 
 datas = [
     (str(project_root / "locales" / "vi.json"), "locales"),
@@ -14,13 +16,14 @@ datas = [
     (str(project_root / "ui" / "assets" / "chevron_down.svg"), "ui/assets"),
 ]
 
-# Bundle local Qualcomm / MediaTek / Google USB driver packages from ./drivers/ if present
-drivers_dir = project_root / "drivers"
-if drivers_dir.is_dir():
-    for drv_file in drivers_dir.rglob("*"):
-        if drv_file.is_file():
-            rel_parent = drv_file.parent.relative_to(project_root).as_posix()
-            datas.append((str(drv_file), rel_parent))
+# Bundle local Qualcomm / MediaTek / Google USB driver packages from ./drivers/ on Windows only
+if is_windows:
+    drivers_dir = project_root / "drivers"
+    if drivers_dir.is_dir():
+        for drv_file in drivers_dir.rglob("*"):
+            if drv_file.is_file():
+                rel_parent = drv_file.parent.relative_to(project_root).as_posix()
+                datas.append((str(drv_file), rel_parent))
 
 a = Analysis(
     ["main.py"],
