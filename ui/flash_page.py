@@ -715,7 +715,9 @@ class FlashPage(QWidget):
                 f"font-family: {T.font_mono}; font-size: 12px; color: {T.warning_fg};"
             )
 
-        slot_txt = f"{dev.current_slot or '?'} / {dev.slot_count or '?'}"
+        slot_val = dev.current_slot.upper() if dev.current_slot else "—"
+        count_val = str(dev.slot_count) if dev.slot_count else "—"
+        slot_txt = f"{slot_val} / {count_val}"
         if dev.is_fastbootd:
             slot_txt += " (fastbootd)"
         self._dev_vals["slot"].setText(slot_txt)

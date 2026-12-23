@@ -24,8 +24,10 @@ from core.models import (
 )
 from core.script_generator import (
     FORBIDDEN_LOCK_PATTERNS,
+    ab_target_name,
     order_logical_partitions,
     order_physical_partitions,
+    split_physical_partitions,
 )
 
 
@@ -231,18 +233,54 @@ def inspect_fastboot_rom_folder(
             )
         )
 
-    # Phase 1: Bootloader physical / firmware / boot partitions
-    for part in order_physical_partitions(physical_parts):
+    # Split physical partitions to match official Xiaomi .bat order (firmware -> super/logical -> wipe -> late boot/vbmeta)
+    early_phys, late_phys = split_physical_partitions(physical_parts)
+    filtered_early = []
+    for part in early_phys:
         if _base_part_name(part) in skip_set:
             skipped_by_option.append(part)
             continue
-        img_file = images_dir / f"{part}.img"
-        if not img_file.is_file():
+        if (images_dir / f"{part}.img").is_file():
+            filtered_early.append(part)
+    filtered_late = []
+    for part in late_phys:
+        if _base_part_name(part) in skip_set:
+            skipped_by_option.append(part)
             continue
-        cmd_args = ["flash", part, str(img_file)]
-        _add_step("bootloader", f"Flash {part}", cmd_args, partition_name=part)
+        if (images_dir / f"{part}.img").is_file():
+            filtered_late.append(part)
 
-    # Phase 2: super.img OR fastbootd logical partitions
+    # Pre-erase boot_ab when flashing boot (matches official Xiaomi reference scripts)
+    if any(_base_part_name(p) == "boot" for p in filtered_early + filtered_late):
+        _add_step(
+            "bootloader",
+            "Erase boot_ab",
+            ["erase", "boot_ab"],
+            partition_name="boot_ab",
+        )
+
+    def _emit_phys_steps(part_list: List[str]) -> None:
+        for part in part_list:
+            img_file = images_dir / f"{part}.img"
+            target = ab_target_name(part)
+            if _base_part_name(part) == "imagefv":
+                _add_step(
+                    "bootloader",
+                    "Erase imagefv_ab",
+                    ["erase", "imagefv_ab"],
+                    partition_name="imagefv_ab",
+                )
+            _add_step(
+                "bootloader",
+                f"Flash {target}",
+                ["flash", target, str(img_file)],
+                partition_name=target,
+            )
+
+    # Phase 1: Bootloader firmware partitions (both slots via _ab)
+    _emit_phys_steps(filtered_early)
+
+    # Phase 2: super.img OR fastbootd logical partitions (both _a and _b)
     if mode == ConversionMode.MIFLASH_SUPER:
         super_img = images_dir / "super.img"
         if not super_img.is_file():
@@ -253,7 +291,43 @@ def inspect_fastboot_rom_folder(
             ["flash", "super", str(super_img)],
             partition_name="super",
         )
+        if flash_mode == FlashMode.CLEAN_WIPE_DATA:
+            _add_step(
+                "finalize",
+                "Erase metadata",
+                ["erase", "metadata"],
+                partition_name="metadata",
+                is_destructive=True,
+            )
+            meta_img = images_dir / "metadata.img"
+            if meta_img.is_file():
+                _add_step(
+                    "finalize",
+                    "Flash metadata.img",
+                    ["flash", "metadata", str(meta_img)],
+                    partition_name="metadata",
+                    is_destructive=True,
+                )
+            user_img = images_dir / "userdata.img"
+            if user_img.is_file():
+                _add_step(
+                    "finalize",
+                    "Flash userdata.img",
+                    ["flash", "userdata", str(user_img)],
+                    partition_name="userdata",
+                    is_destructive=True,
+                )
+            else:
+                _add_step(
+                    "finalize",
+                    "Erase userdata (Factory Reset)",
+                    ["erase", "userdata"],
+                    partition_name="userdata",
+                    is_destructive=True,
+                )
+        _emit_phys_steps(filtered_late)
     else:
+        _emit_phys_steps(filtered_late)
         filtered_logical = []
         for part in order_logical_partitions(logical_parts):
             if _base_part_name(part) in skip_set:
@@ -271,17 +345,19 @@ def inspect_fastboot_rom_folder(
                 img_file = images_dir / f"{part}.img"
                 if not img_file.is_file():
                     continue
-                _add_step(
-                    "fastbootd",
-                    f"Flash {part}_a (fastbootd)",
-                    ["flash", f"{part}_a", str(img_file)],
-                    partition_name=f"{part}_a",
-                )
+                for slot in ("a", "b"):
+                    target = f"{part}_{slot}"
+                    _add_step(
+                        "fastbootd",
+                        f"Flash {target} (fastbootd)",
+                        ["flash", target, str(img_file)],
+                        partition_name=target,
+                    )
 
-    # Phase 3: Finalize active slot, optional wipe, and optional reboot
+    # Phase 3: Finalize active slot, optional wipe (Hybrid), and optional reboot
     _add_step("finalize", "Set active slot A", ["set_active", "a"])
 
-    if flash_mode == FlashMode.CLEAN_WIPE_DATA:
+    if flash_mode == FlashMode.CLEAN_WIPE_DATA and mode == ConversionMode.HYBRID_FASTBOOTD:
         _add_step(
             "finalize",
             "Erase metadata",

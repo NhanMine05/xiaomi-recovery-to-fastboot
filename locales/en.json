@@ -13,8 +13,27 @@
     "debloat": "ADB Debloater",
     "scrcpy": "Scrcpy Mirror",
     "vendor_boot": "Vendor Boot No-AVB",
+    "toolkit": "K100 Pro / Max Tool",
+    "terminal": "CMD / Terminal",
     "tools": "Tools & Binaries",
     "settings": "Settings"
+  },
+  "toolkit": {
+    "page_title": "K100 Pro / Pro Max Tool v1.31 (Full)",
+    "log_title": "Execution Log"
+  },
+  "terminal": {
+    "page_title": "Integrated CMD / Terminal",
+    "cwd_label": "Directory",
+    "change_cwd": "Change Dir...",
+    "open_external": "Open External CMD",
+    "restart": "Restart",
+    "stop": "Stop",
+    "quick_label": "Quick:",
+    "send": "Send",
+    "placeholder": "Type a command (e.g. adb devices, fastboot getvar all) — Up/Down for history, Ctrl+L to clear",
+    "started": "Integrated CMD started",
+    "exited": "Shell exited (code {code})"
   },
   "topbar": {
     "read_device": "Read Device",

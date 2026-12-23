@@ -1,0 +1,18 @@
+【结论 2026-11-08】故障机 C:\Users\liujialin 实测：
+  dir "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"  -> 找到，454,656 字节
+  where powershell                                                    -> 找不到
+  where 本身能跑                                                       -> System32 在 PATH 里
+
+=> 文件在，PATH 缺 C:\Windows\System32\WindowsPowerShell\v1.0 这一条。
+   不是精简系统，不是权限，不是 32 位重定向。
+
+验证："%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -Command "1+1"
+
+修复优先级：
+1. 工具侧用 bin\powershell.cmd 转发器（if exist 绝对路径，不看 PATH）——用户零改动
+2. 或补 PATH（管理员）：
+   "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -Command "$p=[Environment]::GetEnvironmentVariable('Path','Machine'); if($p -notlike '*WindowsPowerShell\v1.0*'){[Environment]::SetEnvironmentVariable('Path',$p+';C:\Windows\System32\WindowsPowerShell\v1.0','Machine'); 'added'} else {'already'}"
+   禁用 setx /M（1024 字符截断会毁 PATH）
+3. 图形界面最稳：系统变量 Path 新建 C:\Windows\System32\WindowsPowerShell\v1.0
+
+注：echo %PATH% | find /c "System32" 返回 1 无诊断价值，PATH 只有一行。

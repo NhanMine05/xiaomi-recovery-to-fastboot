@@ -1,0 +1,252 @@
+================================================================
+  K100 Pro / Pro Max 工具箱   解锁流程说明
+  适用: 1.23  k100pm_tool.bat
+================================================================
+
+一、总体结构
+
+  [1] 正常解锁流程  =  一个流程 + 两个支线 + 一个共用收尾
+
+    主菜单 [1]
+       |
+       +-- 驱动闸门  (先确认驱动, 再往下走)
+       |
+       +-- 选模式  [1] 自动化   [2] 按键版
+             |                    |
+             |                    |
+         1/3 推送 + 写入   <---- 两支线只有"推哪套文件"不同
+             |                    |
+         2/3 进模式 + 解锁  <--- 两支线真正的分叉
+             |                    |
+             +--------+-----------+
+                      |
+                  3/3 还原收尾   <--- 两支线共用同一段代码
+
+  两支线在 3/3 完全合流, 没有任何差别。
+
+
+二、入口: 驱动闸门
+
+  进 [1] 后第一件事不是刷机, 是确认驱动。
+
+  :DRV_GATE 只问一句, 判断依据只有 adb devices / fastboot devices:
+
+      [1] 装驱动    -> 打开工具箱自带驱动安装包, 装完回来再确认
+      [2] 已装好    -> 继续, 并在 logs\.drv_ok 打标记
+      [0] 返回      -> 回主菜单
+
+  两个命令都列不出设备 = 驱动没装好, 或者数据线只供电。
+  设备管理器口径 (这个才是准的):
+      开机状态          应显示 Android ADB Interface / 复合设备
+      白色或橙色界面    应显示 Android Bootloader Interface
+      有黄色感叹号      驱动没装好, 按 [D] 装
+
+  要点: adb 驱动和 fastboot 驱动是两个东西。只装 adb 的电脑,
+        手机一进 fastboot 就和没插线一模一样。
+
+
+三、两支线共同的前置
+
+  :ENSURE_ROOT   提权 (su), 失败直接回主菜单
+  :GUARD_VER     校验机型和版本, 镜像和机型不匹配会拦下
+  :CONFIRM_YN    最后确认一次 (会清数据), 弹确认卡片 (bin\_confirm_ui.ps1), 点"确认继续"
+
+
+四、1/3 推送 + 写入
+
+  这一步只写 5 个分区。
+
+  4.1 推送 (两支线不同)
+
+      自动化 [1-1]  :PUSH_AUTO
+          bin\unlock\abl_unlock.img
+          bin\unlock\efisp_unlock.efi
+          bin\<机型>\<版本>\kernelsu_patched_<版本>.img
+          -> adb push 到 /data/local/tmp, 随机文件名
+
+      按键版 [1-2]  :PUSH_FAKE
+          bin\abl_fake.img
+          bin\efisp_fake.img
+          bin\<机型>\<版本>\kernelsu_patched_<版本>.img
+          -> 同样推到 /data/local/tmp
+
+      推完逐个算 sha256, 主机侧和设备侧比对, 不一致就停。
+      推送阶段一个分区都没写, 手机还在系统里。
+
+  4.2 写入 (两支线相同)  :DD_FAKE
+
+      顺序固定, abl 不成功后面全不写:
+          abl_a         <- abl 镜像
+          abl_b         <- abl 镜像
+          efisp         <- efisp 镜像
+          init_boot_a   <- kernelsu 镜像
+          init_boot_b   <- kernelsu 镜像
+      然后 sync, 删掉 /data/local/tmp 里的临时文件,
+      写 logs\.dd_done 标记 (下次中断可以从这里续接)。
+
+      判定: dd 输出里必须有 "records out" 且没有 error / denied。
+
+  4.3 失败提示
+
+      推送失败 -> [1/3 推送失败] 一个分区都没写, 直接重跑 [1]
+      写入失败 -> [1/3 刷写失败] 写入已中止, 直接重跑 [1] 会整段重写
+
+      两种提示分开, 因为推送失败和写一半是两回事;
+      但下一步都一样: 重跑 [1]。
+
+
+五、2/3 支线 A: 自动化  [1-1]
+
+  目标界面: 橙色 fastboot (不限时)
+
+  1) :REBOOT_GATE 确认重启
+  2) :GOTO_MODE orange 0
+       手机在系统   -> adb reboot bootloader
+       误入白色     -> fastboot reboot bootloader
+       橙色         -> 到达, 继续
+       没设备       -> 等; 首次进 fastboot 30 秒还没设备才弹一次驱动安装
+  3) :UNLOCK_OEM
+       查 getvar unlocked
+       已解锁 -> 跳过
+       未解锁 -> 确认后发 fastboot oem unlock (看门狗 180 秒)
+                 手机会重启, 脚本等它回到橙色并复核
+       若关键分区还没解锁: 直接停下 (oem 没有 unlock_critical 这条命令), 提示跑 [5]
+  4) 置 AUTOUNL=1 / UODONE=1, 直接进 3/3
+
+  特点: 全程不用按手机任何键, 但用的是非官方解锁件, 不推荐长期用。
+
+
+六、2/3 支线 B: 按键版  [1-2]
+
+  目标界面: 白色 superfastboot (不限时)
+
+  1) :REBOOT_GATE 确认重启
+  2) :GOTO_MODE white 0
+       手机在系统   -> adb reboot, 提示"第一屏出现白字时按住音量下键"
+       误入橙色     -> fastboot reboot, 提示重启后按音量下
+                       (橙色跳不进白色, 只能重启 + 按音量下)
+       白色         -> 到达, 继续
+       没设备       -> 等; 30 秒还没设备弹一次驱动安装
+  3) :UNLOCK_ALL
+       查 getvar unlocked
+       未解锁 -> 确认后发 fastboot flashing unlock (看门狗 180 秒)
+                 手机重启, 提示继续按住音量下
+                 脚本重新进白色: :GOTO_MODE white 0
+       然后发 fastboot flashing unlock_critical
+       发完手机会自动重启进入系统, 这次什么都不要按
+  4) :WAIT_LEAVE 30 等手机真的离开 fastboot
+  5) 进 3/3
+
+  要点: 2/3 只认白色。停在橙色不算成功, 会被踢回去重启按音量下。
+        因为解锁命令只能在白色界面发。
+
+
+七、3/3 还原收尾 (两支线共用)
+
+  目标界面: 橙色 fastboot (不限时)
+
+  1) 一进来先 set "DRV_PROMPTED=1"
+        关掉驱动安装弹窗。这一段手机是在开机过程中短暂消失,
+        不是缺驱动, 已经解锁过就不该再弹。
+  2) :ENSURE_UNLOCKED -> :GOTO_MODE orange 0
+       手机在系统   -> adb reboot bootloader, 提示什么都不要按
+       停在白色     -> fastboot reboot bootloader (白色支持, 实测可到橙色)
+       橙色         -> 到达
+       上次断在橙色但没解锁 -> 问上次跑的是哪种模式, 决定怎么续接
+  3) :REQUIRE_ORANGE 校验
+       必须是橙色 fastboot
+       必须 Device unlocked: true
+       必须 Device critical unlocked: true
+  4) :RESTORE_CORE
+       flash 官方 abl   (看门狗 15 秒 + 120 秒宽限)
+       erase efisp      (看门狗 15 秒 + 120 秒宽限)
+       清数据 userdata / metadata / frp
+  5) 成功 -> 提示完成 -> 重启手机
+
+  要点: 3/3 只认橙色。停在白色会自动发 reboot bootloader 转过去,
+        全程不用按键。
+
+
+八、模式切换规则 (白 / 橙 / adb)
+
+  当前状态      目标白色                    目标橙色
+  --------------------------------------------------------------
+  adb           adb reboot                   adb reboot bootloader
+                第一屏按音量下               什么都不要按
+
+  white         已经是目标                   fastboot reboot bootloader
+                                            自动, 不用按键
+
+  orange        fastboot reboot             已经是目标
+                重启后按音量下
+
+  unknown       不发任何命令, 也不重启手机
+  (读不出界面)  fastboot 命令本身就不通, 发 reboot 一样没反应, 所以一条都不发
+                长按电源 15 秒关机 -> 按住音量下 + 电源 10 秒进 fastboot
+                300 秒内重新连上会自动继续; 超过 300 秒停止, 回主菜单跑 [5]
+
+  none          等, 30 秒弹一次驱动         同上
+
+
+九、超时机制
+
+  只有"刷机命令"有超时, 等设备 / 切模式一律是长等待或不限时。
+
+  刷写 / 擦除命令   15 秒没返回 -> 再等 120 秒 -> 仍无响应才判失败
+  解锁命令          180 秒没返回 -> 再等 120 秒 -> 仍无响应才判失败
+  2/3 按键版进白色  不限时
+  2/3 自动化进橙色  不限时
+  3/3 进橙色        不限时
+
+  [4] [5] 进橙色   不限时
+
+  白色回橙色        [4] [5] [12] [13] 不限时
+  连续无设备        2400 秒才判失败
+  无设备满 300 秒   提示一次"重跑 [5]", 但不打断等待
+
+  读不出界面        300 秒判失败 (fastboot 在但 oem device-info 读不出, 脚本发不了任何命令)
+
+
+十、报错说明
+
+  环节                        提示                                   下一步
+  ---------------------------------------------------------------------------
+  1/3 推送失败                [1/3 推送失败] 一个分区都没写          重跑 [1]
+  1/3 写入失败                [1/3 刷写失败] 写入已中止              重跑 [1]
+  2/3 按键版没进白色          2/3 没能进入白色 superfastboot         跑 [5]
+  2/3 按键版解锁失败          2/3 解锁命令没成功                     跑 [5]
+  2/3 自动化没进橙色          没能进入橙色 fastboot                  跑 [5]
+  2/3 自动化解锁没完成        解锁没有完成                           跑 [5]
+  3/3 没进橙色                3/3 没能进入橙色 fastboot              跑 [5]
+  3/3 还原中断                3/3 还原中断: <具体原因>               跑 [5]
+  刷写命令无响应              fastboot 命令 N 秒没有返回             跑 [5]
+
+  读不出 fastboot 界面        读不出 fastboot 界面已经超过 N 秒        跑 [5]
+
+  [5] = 卸载假回锁 (还原官方 abl + 擦 efisp + 清数据)。
+        [5] 可以重复跑, 断在哪从哪接着做, 不会更糟。
+
+  统一话术:
+      禁止拔线 / 禁止长按电源 / 禁止重启电脑 / 禁止关窗口
+      手机保持原样, 回主菜单跑 [5] 续接
+
+
+十一、每一步实际执行了什么
+
+  1/3 推送      adb push 三个镜像到 /data/local/tmp, 逐个 sha256 比对
+  1/3 写入      su dd 写 abl_a / abl_b / efisp / init_boot_a / init_boot_b
+  2/3 按键版    fastboot flashing unlock -> 手机重启 -> 再进白色 -> flashing unlock_critical
+  2/3 自动化    fastboot oem unlock (会清理数据)
+  3/3 还原      fastboot flash abl -> fastboot erase efisp -> erase userdata / metadata / frp
+
+
+
+十二、中断后怎么续
+
+  任何时候中断, 手机不要动, 回主菜单跑 [5]。
+  [5] 会自己判断手机在哪个界面:
+      在系统   -> adb reboot bootloader 拉回橙色
+      在白色   -> fastboot reboot bootloader 转橙色
+      在橙色   -> 直接开始还原
+
+================================================================

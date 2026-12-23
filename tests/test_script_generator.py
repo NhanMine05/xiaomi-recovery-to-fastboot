@@ -32,8 +32,11 @@ def test_hybrid_flash_all_contains_codename_guard_fastbootd_and_wipe_never_lock(
     # Interactive error recovery handler (Skip / Retry / Abort) for partition flashes
     assert ":ask_on_error" in script
     assert "choice /c SRA" in script
-    assert 'call :ask_on_error "boot"' in script
+    assert 'call :ask_on_error "boot_ab"' in script
     assert 'call :ask_on_error "system_a"' in script
+    assert 'call :ask_on_error "system_b"' in script
+    assert "anti_version.txt" in script
+    assert "erase boot_ab" in script
 
     # Codename mismatch must remain strictly non-skippable (goes straight to :error)
     mismatch_block = script[
@@ -42,21 +45,23 @@ def test_hybrid_flash_all_contains_codename_guard_fastbootd_and_wipe_never_lock(
     assert "goto :error" in mismatch_block
     assert "ask_on_error" not in mismatch_block
 
-    # Phase 1 bootloader physical flashes before reboot fastboot
-    idx_modem = script.index("flash modem")
-    idx_boot = script.index("flash boot")
-    idx_reboot_fb = script.index('"%FASTBOOT%" reboot fastboot')
-    idx_sys = script.index("flash system_a")
-    idx_set_active = script.index('"%FASTBOOT%" set_active a')
-    idx_erase_user = script.index('"%FASTBOOT%" erase userdata')
-    idx_erase_meta = script.index('"%FASTBOOT%" erase metadata')
-    idx_reboot = script.rindex('"%FASTBOOT%" reboot')
+    # Official Xiaomi order: firmware (_ab) -> reboot fastboot -> logical (_a + _b) -> late boot/vbmeta (_ab) -> set_active -> wipe -> reboot
+    idx_modem = script.index("flash modem_ab")
+    idx_reboot_fb = script.index('"%FASTBOOT%" %* reboot fastboot')
+    idx_sys_a = script.index("flash system_a")
+    idx_sys_b = script.index("flash system_b")
+    idx_boot = script.index("flash boot_ab")
+    idx_set_active = script.index('"%FASTBOOT%" %* set_active a')
+    idx_erase_meta = script.index('"%FASTBOOT%" %* erase metadata')
+    idx_erase_user = script.index('"%FASTBOOT%" %* erase userdata')
+    idx_reboot = script.rindex('"%FASTBOOT%" %* reboot')
 
     assert (
         idx_modem
-        < idx_boot
         < idx_reboot_fb
-        < idx_sys
+        < idx_sys_a
+        < idx_sys_b
+        < idx_boot
         < idx_set_active
         < idx_erase_meta
         < idx_erase_user
@@ -84,10 +89,11 @@ def test_hybrid_flash_keep_data_preserves_userdata_and_never_injects_vbmeta_avb_
         wipe_data=False,
     )
 
-    # vbmeta partitions flash cleanly without --disable-verity / --disable-verification
-    assert '"%FASTBOOT%" flash vbmeta ' in script
-    assert '"%FASTBOOT%" flash vbmeta_system ' in script
-    assert '"%FASTBOOT%" flash vbmeta_vendor ' in script
+    # vbmeta partitions flash to both slots (_ab) cleanly without --disable-verity / --disable-verification
+    assert '"%FASTBOOT%" flash vbmeta_ab ' in script
+    assert '"%FASTBOOT%" flash vbmeta_system_ab ' in script
+    assert '"%FASTBOOT%" flash vbmeta_vendor_ab ' in script
+    assert "platform_security_patch.txt" in script
     assert "--disable-verity" not in script
     assert "--disable-verification" not in script
 
@@ -170,9 +176,10 @@ def test_linux_flash_script_has_codename_guard_fastbootd_and_never_locks() -> No
     assert "\r\n" not in sh
     assert "getvar product" in sh
     assert '"myron"' in sh and '"myron_global"' in sh
-    assert 'run_step "boot"' in sh
+    assert 'run_step "boot_ab"' in sh
     assert 'run_step "reboot fastboot"' in sh
     assert 'run_step "system_a"' in sh
+    assert 'run_step "system_b"' in sh
     assert 'run_step "erase userdata"' in sh
     low = sh.lower()
     assert "oem lock" not in low

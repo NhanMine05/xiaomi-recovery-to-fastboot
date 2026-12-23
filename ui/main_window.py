@@ -7,6 +7,7 @@ from typing import Dict, Optional
 from PySide6.QtCore import QTimer, QUrl, Qt
 from PySide6.QtGui import QCloseEvent, QDesktopServices
 from PySide6.QtWidgets import (
+    QApplication,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -39,10 +40,12 @@ from ui.icons import svg_icon, svg_pixmap
 from ui.quick_tools_page import QuickToolsPage
 from ui.scrcpy_page import ScrcpyPage
 from ui.settings_page import SettingsPage
+from ui.terminal_page import TerminalPage
 from ui.theme import TOKENS as T
+from ui.toolkit_page import ToolkitPage
 from ui.tools_page import ToolsPage
 from ui.vendor_boot_page import VendorBootPage
-from ui.widgets import DriverAlertBanner, StatusPill, escape_btn_text, set_dynamic_prop
+from ui.widgets import BlockWheelOnInputsFilter, DriverAlertBanner, StatusPill, escape_btn_text, set_dynamic_prop
 
 
 class MainWindow(QMainWindow):
@@ -54,8 +57,10 @@ class MainWindow(QMainWindow):
     PAGE_DEBLOAT = 3
     PAGE_SCRCPY = 4
     PAGE_VENDOR_BOOT = 5
-    PAGE_TOOLS = 6
-    PAGE_SETTINGS = 7
+    PAGE_TOOLKIT = 6
+    PAGE_TERMINAL = 7
+    PAGE_TOOLS = 8
+    PAGE_SETTINGS = 9
 
     PAGE_TITLES = (
         "convert.page_title",
@@ -64,8 +69,23 @@ class MainWindow(QMainWindow):
         "debloat.page_title",
         "scrcpy.page_title",
         "vendor_boot.page_title",
+        "toolkit.page_title",
+        "terminal.page_title",
         "tools.page_title",
         "settings.page_title",
+    )
+
+    NAV_DEFS = (
+        ("convert", "nav.convert"),
+        ("flash", "nav.flash"),
+        ("power", "nav.quick_tools"),
+        ("sparkles", "nav.debloat"),
+        ("monitor", "nav.scrcpy"),
+        ("shield_off", "nav.vendor_boot"),
+        ("key", "nav.toolkit"),
+        ("terminal", "nav.terminal"),
+        ("tools", "nav.tools"),
+        ("settings", "nav.settings"),
     )
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
@@ -88,6 +108,10 @@ class MainWindow(QMainWindow):
         self.setMinimumSize(1080, 680)
 
         self._build_ui()
+        self._wheel_filter = BlockWheelOnInputsFilter(self)
+        app = QApplication.instance()
+        if app is not None:
+            app.installEventFilter(self._wheel_filter)
         self._wire_device_store()
         self.i18n.subscribe(self._on_language_switched)
         self._retranslate_all()
@@ -143,17 +167,7 @@ class MainWindow(QMainWindow):
 
         # Primary Navigation Items
         self._nav_buttons: list[QPushButton] = []
-        nav_defs = [
-            ("convert", "nav.convert"),
-            ("flash", "nav.flash"),
-            ("power", "nav.quick_tools"),
-            ("sparkles", "nav.debloat"),
-            ("monitor", "nav.scrcpy"),
-            ("shield_off", "nav.vendor_boot"),
-            ("tools", "nav.tools"),
-            ("settings", "nav.settings"),
-        ]
-        for idx, (icon_name, _key) in enumerate(nav_defs):
+        for idx, (icon_name, _key) in enumerate(self.NAV_DEFS):
             btn = QPushButton()
             btn.setProperty("navItem", True)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -162,7 +176,7 @@ class MainWindow(QMainWindow):
             rail_lay.addWidget(btn)
             self._nav_buttons.append(btn)
 
-        self._nav_icon_names = [d[0] for d in nav_defs]
+        self._nav_icon_names = [d[0] for d in self.NAV_DEFS]
 
         rail_lay.addStretch(1)
 
@@ -278,6 +292,10 @@ class MainWindow(QMainWindow):
             self.i18n, self.tool_manager, device_store=self.device_store
         )
         self._vendor_boot_page = VendorBootPage(self.i18n)
+        self._toolkit_page = ToolkitPage(
+            self.i18n, self.tool_manager, device_store=self.device_store
+        )
+        self._terminal_page = TerminalPage(self.i18n, self.tool_manager)
         self._tools_page = ToolsPage(self.i18n, self.config_store, self.tool_manager)
         self._settings_page = SettingsPage(self.i18n, self.config_store)
 
@@ -287,6 +305,8 @@ class MainWindow(QMainWindow):
         self._stack.addWidget(self._debloat_page)
         self._stack.addWidget(self._scrcpy_page)
         self._stack.addWidget(self._vendor_boot_page)
+        self._stack.addWidget(self._toolkit_page)
+        self._stack.addWidget(self._terminal_page)
         self._stack.addWidget(self._tools_page)
         self._stack.addWidget(self._settings_page)
 
@@ -341,12 +361,20 @@ class MainWindow(QMainWindow):
         self._page_title_lbl.setText(self.i18n.t(self.PAGE_TITLES[index]))
 
         if index == self.PAGE_FLASH:
-            # Always preserve & render cached device state immediately; auto-read once if empty.
+            # Always preserve & render cached device state immediately; auto-read if empty or missing slot.
             self._flash_page.sync_from_device_store()
-            self.device_store.ensure_loaded(
-                self.tool_manager.resolve_fastboot_exe(),
-                adb_exe=self.tool_manager.resolve_adb_exe(),
-            )
+            dev = self.device_store.device_info
+            if dev and dev.is_fastboot and not dev.current_slot and not self.device_store.is_reading:
+                self.device_store.refresh(
+                    self.tool_manager.resolve_fastboot_exe(),
+                    silent=True,
+                    adb_exe=self.tool_manager.resolve_adb_exe(),
+                )
+            else:
+                self.device_store.ensure_loaded(
+                    self.tool_manager.resolve_fastboot_exe(),
+                    adb_exe=self.tool_manager.resolve_adb_exe(),
+                )
         elif index == self.PAGE_QUICK_TOOLS:
             self._quick_tools_page.sync_from_device_store()
             self.device_store.ensure_loaded(
@@ -365,6 +393,14 @@ class MainWindow(QMainWindow):
                 self.tool_manager.resolve_fastboot_exe(),
                 adb_exe=self.tool_manager.resolve_adb_exe(),
             )
+        elif index == self.PAGE_TOOLKIT:
+            self._toolkit_page.sync_from_device_store()
+            self.device_store.ensure_loaded(
+                self.tool_manager.resolve_fastboot_exe(),
+                adb_exe=self.tool_manager.resolve_adb_exe(),
+            )
+        elif index == self.PAGE_TERMINAL:
+            self._terminal_page.ensure_started()
 
     def _set_language(self, lang: str) -> None:
         self.config_store.settings.language = lang
@@ -382,17 +418,7 @@ class MainWindow(QMainWindow):
         self._rail_safe_title.setText(t("app.safety_rail_title"))
         self._rail_safe_desc.setText(t("app.safety_rail_desc"))
 
-        nav_keys = (
-            "nav.convert",
-            "nav.flash",
-            "nav.quick_tools",
-            "nav.debloat",
-            "nav.scrcpy",
-            "nav.vendor_boot",
-            "nav.tools",
-            "nav.settings",
-        )
-        for idx, key in enumerate(nav_keys):
+        for idx, (_icon, key) in enumerate(self.NAV_DEFS):
             label = escape_btn_text(t(key))
             if idx == self.PAGE_TOOLS and self._missing_core_tools:
                 label = f"{label}  •"
@@ -417,6 +443,8 @@ class MainWindow(QMainWindow):
         self._debloat_page.retranslate()
         self._scrcpy_page.retranslate()
         self._vendor_boot_page.retranslate()
+        self._toolkit_page.retranslate()
+        self._terminal_page.retranslate()
         self._tools_page.retranslate()
         self._settings_page.retranslate()
 
@@ -452,6 +480,7 @@ class MainWindow(QMainWindow):
 
     def _on_device_changed(self, info: Optional[DeviceInfo]) -> None:
         self._refresh_device_pill()
+        self._toolkit_page.set_connected_device(info)
         # On Windows: if no device was detected and driver status hasn't confirmed all installed,
         # trigger a lightweight background driver check (respecting session dismissal).
         if IS_WINDOWS and (info is None or not info.is_connected) and not self._driver_banner_dismissed:
@@ -510,7 +539,7 @@ class MainWindow(QMainWindow):
             t(
                 "topbar.device_connected",
                 product=dev.product or dev.serial,
-                slot=(dev.current_slot or "?").upper(),
+                slot=(dev.current_slot or "—").upper(),
                 lock_state=lock_state,
             ),
             variant,
@@ -624,6 +653,7 @@ class MainWindow(QMainWindow):
             or self._debloat_page.is_busy()
             or self._scrcpy_page.is_busy()
             or self._vendor_boot_page.is_busy()
+            or self._toolkit_page.is_busy()
             or self._tools_page.is_busy()
         )
         if busy:
@@ -640,7 +670,9 @@ class MainWindow(QMainWindow):
             self._convert_page.cancel_active_jobs()
             self._debloat_page.cancel_active_jobs()
             self._scrcpy_page.cancel_active_jobs()
+            self._toolkit_page.cancel_active_jobs()
             self._tools_page.cancel_active_jobs()
+        self._terminal_page.shutdown()
         if self._driver_check_worker and self._driver_check_worker.isRunning():
             self._driver_check_worker.wait(1500)
         event.accept()

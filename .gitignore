@@ -12,17 +12,19 @@ build/
 dist/
 
 # Runtime binaries, user config, and ROM outputs
-bin/
+/bin/
 output/
 config.json
 *.stackdump
 *.part
 *.patching
 
-# Large ROM & partition image files
+# Large ROM & partition image files (keep bundled K100 toolkit assets)
 *.zip
 *.tgz
 *.img
+!vendor/k100pm/**
+!vendor/k100pm/**/*.img
 
 # OS & Editor files
 .DS_Store

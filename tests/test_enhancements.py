@@ -250,7 +250,7 @@ def test_vbmeta_avb_toggle_removed_and_legacy_manifest_backward_compatible(
     )
     plan = inspect_fastboot_rom_folder(tmp_path / "legacy_rom", flash_mode=FlashMode.UPDATE_KEEP_DATA)
     all_cmds = [" ".join(s.args) for s in plan.steps]
-    assert any("flash vbmeta " in c for c in all_cmds)
+    assert any("flash vbmeta_ab " in c for c in all_cmds)
     assert not any("--disable-verity" in c or "--disable-verification" in c for c in all_cmds)
 
 
@@ -308,11 +308,11 @@ def test_converter_skip_modem_and_boot_excludes_extraction_and_scripts(
     bat_all = (out_dir / "flash_all.bat").read_text(encoding="utf-8")
     bat_keep = (out_dir / "flash_all_except_data.bat").read_text(encoding="utf-8")
     for bat in (bat_all, bat_keep):
-        assert "flash modem " not in bat
-        assert "flash modemfirmware " not in bat
-        assert "flash boot " not in bat
-        assert "flash init_boot " in bat
-        assert "flash vendor_boot " in bat
+        assert "flash modem" not in bat
+        assert "flash modemfirmware" not in bat
+        assert "flash boot" not in bat
+        assert "flash init_boot_ab " in bat
+        assert "flash vendor_boot_ab " in bat
 
 
 # ================= REQ #5: SHARED DEVICE STATE PERSISTENCE ACROSS TABS =================
@@ -386,6 +386,9 @@ def test_log_sanitizer_filters_unknown_command_and_fixes_garbled_encoding(qapp: 
     assert sanitize_log_line("欽") is None
     assert sanitize_log_line("\ufffd\ufffd") is None
     assert sanitize_log_line("   ⠋  ") is None
+    assert sanitize_log_line("\x1b[1A\x1b[J…  ") is None
+    assert sanitize_log_line("...") is None
+    assert sanitize_log_line("aop_config:100") == "aop_config:100"
     # Keeps legitimate Vietnamese text!
     assert sanitize_log_line("Đã hoàn tất trích xuất 12 phân vùng.") == "Đã hoàn tất trích xuất 12 phân vùng."
 
@@ -513,8 +516,16 @@ def test_main_window_tab_switches_device_persistence_and_driver_banner_dismiss(
     monkeypatch.setattr(MainWindow, "_run_driver_check", lambda self: None)
     win = MainWindow()
     try:
-        # 8 pages: Convert, Flash, Quick Flash & Reboot, ADB Debloater, Scrcpy, Vendor Boot No-AVB, Tools, Settings
-        assert win._stack.count() == 8
+        # 10 pages: Convert, Flash, Quick Flash & Reboot, ADB Debloater, Scrcpy, Vendor Boot No-AVB, K100 Tool, CMD/Terminal, Tools, Settings
+        assert win._stack.count() == 10
+        assert len(win._nav_buttons) == len(win.NAV_DEFS)
+        from ui.widgets import escape_btn_text
+
+        for idx, (_icon, key) in enumerate(win.NAV_DEFS):
+            expected = escape_btn_text(win.i18n.t(key))
+            assert win._nav_buttons[idx].text().startswith(expected), (
+                f"Nav button {idx} expected prefix {expected!r}, got {win._nav_buttons[idx].text()!r}"
+            )
 
         # Missing drivers banner shows, and once dismissed does not re-show on empty device read
         missing = DriverCheckResult(qualcomm_installed=False, mediatek_installed=False)
@@ -554,6 +565,8 @@ def test_main_window_tab_switches_device_persistence_and_driver_banner_dismiss(
         win.switch_page(win.PAGE_DEBLOAT)
         win.switch_page(win.PAGE_SCRCPY)
         win.switch_page(win.PAGE_VENDOR_BOOT)
+        win.switch_page(win.PAGE_TOOLKIT)
+        win.switch_page(win.PAGE_TERMINAL)
         win.switch_page(win.PAGE_TOOLS)
         win.switch_page(win.PAGE_SETTINGS)
         win._set_language("en")

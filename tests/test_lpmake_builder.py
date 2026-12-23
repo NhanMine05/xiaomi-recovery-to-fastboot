@@ -177,7 +177,7 @@ def test_device_manager_parsers_and_flash_preflight(tmp_path: Path) -> None:
     # Confirm transition step to fastbootd and erase userdata are present, no AVB flags and no lock command
     all_cmd_strings = [" ".join(s.args).lower() for s in plan.steps]
     assert any("reboot fastboot" in c for c in all_cmd_strings)
-    assert any("flash vbmeta " in c for c in all_cmd_strings)
+    assert any("flash vbmeta_ab " in c for c in all_cmd_strings)
     assert not any("--disable-verity" in c or "--disable-verification" in c for c in all_cmd_strings)
     assert any("erase userdata" in c for c in all_cmd_strings)
     assert not any("oem lock" in c or "flashing lock" in c for c in all_cmd_strings)
@@ -267,10 +267,11 @@ def test_flash_plan_skip_abl_init_boot_and_disable_auto_reboot(tmp_path: Path) -
     assert plan.auto_reboot is False
 
     cmds = [" ".join(s.args) for s in plan.steps]
-    assert not any("flash abl " in c for c in cmds)
-    assert not any("flash init_boot " in c for c in cmds)
-    assert any("flash boot " in c for c in cmds)
-    assert any("flash vbmeta " in c for c in cmds)
+    assert not any("flash abl" in c for c in cmds)
+    assert not any("flash init_boot" in c for c in cmds)
+    assert any("flash boot_ab " in c for c in cmds)
+    assert any("flash vbmeta_ab " in c for c in cmds)
     assert any("flash system_a " in c for c in cmds)
+    assert any("flash system_b " in c for c in cmds)
     assert cmds[-1] != "reboot"
     assert not any(s.args == ["reboot"] for s in plan.steps)

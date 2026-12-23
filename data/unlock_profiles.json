@@ -1,0 +1,52 @@
+{
+  "profiles": [
+    {
+      "codename": "athens",
+      "display_name": "Redmi K100 Pro (athens)",
+      "versions": [
+        "306",
+        "307",
+        "404",
+        "405",
+        "406",
+        "407"
+      ],
+      "unlock_abl": "unlock/abl_unlock.img",
+      "unlock_efisp": "unlock/efisp_unlock_athens.efi",
+      "fake_abl": "fake/abl_fake.img",
+      "fake_efisp": "fake/efisp_fake_athens.img",
+      "version_dir_pattern": "{codename}/{version}",
+      "abl_pattern": "abl{version}.img",
+      "init_boot_pattern": "init_boot{version}.img",
+      "ksu_init_boot_pattern": "kernelsu_patched_{version}.img",
+      "unlock_command": "flashing unlock",
+      "notes": "Hỗ trợ OS 306/307/404/405/406/407. Không hỗ trợ 301/402.",
+      "base_dir": ""
+    },
+    {
+      "codename": "songyuan",
+      "display_name": "Redmi K100 Pro Max (songyuan)",
+      "versions": [
+        "306",
+        "308",
+        "310",
+        "404",
+        "405",
+        "407",
+        "408",
+        "409"
+      ],
+      "unlock_abl": "unlock/abl_unlock.img",
+      "unlock_efisp": "unlock/efisp_unlock.efi",
+      "fake_abl": "fake/abl_fake.img",
+      "fake_efisp": "fake/efisp_fake.img",
+      "version_dir_pattern": "{codename}/{version}",
+      "abl_pattern": "abl{version}.img",
+      "init_boot_pattern": "init_boot{version}.img",
+      "ksu_init_boot_pattern": "kernelsu_patched_{version}.img",
+      "unlock_command": "flashing unlock",
+      "notes": "Hỗ trợ OS 306/308/310/404/405/407/408/409. Không hỗ trợ 301/402.",
+      "base_dir": ""
+    }
+  ]
+}

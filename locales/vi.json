@@ -13,8 +13,27 @@
     "debloat": "Xoá App Rác ADB",
     "scrcpy": "Scrcpy / Màn hình",
     "vendor_boot": "Vendor Boot No-AVB",
+    "toolkit": "K100 Pro / Max Tool",
+    "terminal": "CMD / Terminal",
     "tools": "Công cụ & Binary",
     "settings": "Cài đặt"
+  },
+  "toolkit": {
+    "page_title": "K100 Pro / Pro Max Tool v1.31 (Đầy đủ)",
+    "log_title": "Nhật ký thực thi"
+  },
+  "terminal": {
+    "page_title": "CMD / Terminal tích hợp",
+    "cwd_label": "Thư mục",
+    "change_cwd": "Đổi thư mục...",
+    "open_external": "Mở CMD ngoài",
+    "restart": "Khởi động lại",
+    "stop": "Dừng",
+    "quick_label": "Lệnh nhanh:",
+    "send": "Gửi",
+    "placeholder": "Nhập lệnh (vd: adb devices, fastboot getvar all) — mũi tên Lên/Xuống xem lịch sử, Ctrl+L xóa màn hình",
+    "started": "Đã khởi chạy CMD tích hợp",
+    "exited": "CMD đã thoát (mã {code})"
   },
   "topbar": {
     "read_device": "Đọc thiết bị",

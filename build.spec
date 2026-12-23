@@ -25,6 +25,14 @@ if is_windows:
                 rel_parent = drv_file.parent.relative_to(project_root).as_posix()
                 datas.append((str(drv_file), rel_parent))
 
+# Bundle complete K100ProMax_Tool_1.31_VI runtime assets so the built .exe works standalone
+k100_vendor_dir = project_root / "vendor" / "k100pm"
+if k100_vendor_dir.is_dir():
+    for k100_file in k100_vendor_dir.rglob("*"):
+        if k100_file.is_file():
+            rel_parent = k100_file.parent.relative_to(project_root).as_posix()
+            datas.append((str(k100_file), rel_parent))
+
 a = Analysis(
     ["main.py"],
     pathex=[str(project_root)],

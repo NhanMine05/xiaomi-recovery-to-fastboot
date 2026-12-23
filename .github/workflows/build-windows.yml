@@ -175,11 +175,16 @@ jobs:
           name: XiaomiRecoveryToFastbootStudio-linux-deb
           path: release-assets
 
+      - name: Checkout repository for release notes
+        uses: actions/checkout@v4
+
       - name: Publish GitHub Release on tag push
         uses: softprops/action-gh-release@v2
         with:
+          name: "v1.3.0 — K100 Tool, CMD tích hợp & Dual-slot _ab"
+          body_path: RELEASE_NOTES_v1.3.0.md
           files: |
             release-assets/XiaomiRecoveryToFastbootStudio.exe
             release-assets/XiaomiRecoveryToFastbootStudio-linux-x64.tar.gz
             release-assets/xiaomi-recovery-to-fastboot-studio_*_amd64.deb
-          generate_release_notes: true
+          generate_release_notes: false

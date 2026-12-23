@@ -33,6 +33,23 @@ from core.vendor_boot_patcher import patch_vendor_boot_image
 
 
 PROGRESS_PCT_RE = re.compile(r"(\d{1,3})\s*%")
+MACHINE_PROGRESS_RE = re.compile(r"^([A-Za-z0-9_.\-]+):(\d{1,3})$")
+
+
+def supports_machine_readable_output(pd_exe: Path) -> bool:
+    """Return True if payload-dumper-go supports -m / -machine-readable output."""
+    try:
+        proc = subprocess.run(
+            [str(pd_exe), "-h"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            timeout=5,
+            creationflags=get_subprocess_creation_flags(),
+        )
+        help_text = (proc.stdout or b"").decode("utf-8", errors="replace")
+        return "-machine-readable" in help_text
+    except Exception:
+        return False
 
 
 class ConversionError(RuntimeError):
@@ -398,6 +415,7 @@ class ConversionWorker(QThread):
         self.progress_changed.emit(8, f"Extracting {len(selected_infos)} partitions from payload.bin...")
 
         all_names = [p.name for p in rom.partitions]
+        use_machine_output = supports_machine_readable_output(pd_exe)
         cmd = [
             str(pd_exe),
             "-c",
@@ -405,6 +423,8 @@ class ConversionWorker(QThread):
             "-o",
             str(images_dir),
         ]
+        if use_machine_output:
+            cmd.append("-m")
         if len(selected_infos) < len(all_names):
             cmd.extend(["-p", ",".join(p.name for p in selected_infos)])
         cmd.append(str(rom.zip_path))
@@ -412,9 +432,53 @@ class ConversionWorker(QThread):
         completed_parts = 0
         total_parts = max(1, len(selected_infos))
         extract_end_pct = 62 if cfg.mode == ConversionMode.MIFLASH_SUPER else 76
+        part_progress: dict[str, int] = {}
+        logged_started: set[str] = set()
+        logged_done: set[str] = set()
+        selected_name_set = {p.name for p in selected_infos}
+
+        def _update_overall_progress(active_label: str) -> None:
+            if part_progress:
+                overall = sum(part_progress.values()) / (total_parts * 100.0)
+            else:
+                existing_imgs = sum(
+                    1 for p in selected_infos if (images_dir / f"{p.name}.img").is_file()
+                )
+                overall = existing_imgs / total_parts
+            pct = 8 + int(min(1.0, overall) * (extract_end_pct - 8))
+            self.progress_changed.emit(pct, active_label)
 
         def _on_extract_line(line: str) -> None:
             nonlocal completed_parts
+            m_machine = MACHINE_PROGRESS_RE.match(line.strip())
+            if m_machine and m_machine.group(1) in selected_name_set:
+                part_name = m_machine.group(1)
+                part_pct = min(100, int(m_machine.group(2)))
+                prev_pct = part_progress.get(part_name, -1)
+                part_progress[part_name] = max(prev_pct, part_pct)
+
+                if part_pct >= 100 and part_name not in logged_done:
+                    logged_done.add(part_name)
+                    completed_parts = len(logged_done)
+                    self.log_message.emit(
+                        "OK",
+                        f"Extracted {part_name}.img ({completed_parts}/{total_parts})",
+                    )
+                    _update_overall_progress(
+                        f"Extracted {completed_parts}/{total_parts} partitions"
+                    )
+                elif part_name not in logged_started:
+                    logged_started.add(part_name)
+                    self.log_message.emit("INFO", f"Extracting {part_name}.img...")
+                    _update_overall_progress(
+                        f"Extracting {part_name} ({completed_parts}/{total_parts})..."
+                    )
+                elif part_pct != prev_pct:
+                    _update_overall_progress(
+                        f"Extracting {part_name} ({part_pct}% · {completed_parts}/{total_parts})..."
+                    )
+                return
+
             self.log_message.emit("INFO", line)
             low = line.lower()
             if "done" in low or "verified" in low or "extracted" in low:
@@ -428,7 +492,6 @@ class ConversionWorker(QThread):
                 m = PROGRESS_PCT_RE.search(line)
                 if m:
                     inner = min(100, int(m.group(1)))
-                    # Blend conservatively while polling disk count
                     existing_imgs = sum(
                         1 for p in selected_infos if (images_dir / f"{p.name}.img").is_file()
                     )
