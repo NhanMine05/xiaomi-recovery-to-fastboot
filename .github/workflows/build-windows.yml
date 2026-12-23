@@ -181,8 +181,8 @@ jobs:
       - name: Publish GitHub Release on tag push
         uses: softprops/action-gh-release@v2
         with:
-          name: "v1.3.0 — K100 Tool, CMD tích hợp & Dual-slot _ab"
-          body_path: RELEASE_NOTES_v1.3.0.md
+          name: "v1.3.1 — Chuẩn hóa file .bat Xiaomi gốc & icon EXE"
+          body_path: RELEASE_NOTES_v1.3.1.md
           files: |
             release-assets/XiaomiRecoveryToFastbootStudio.exe
             release-assets/XiaomiRecoveryToFastbootStudio-linux-x64.tar.gz

@@ -12,7 +12,7 @@ if [ ! -x "$BIN_SRC" ]; then
     exit 1
 fi
 
-APP_VERSION="$(python3 -c "import re, pathlib; m = re.search(r'APP_VERSION\s*=\s*\"([^\"]+)\"', pathlib.Path('$REPO_ROOT/core/models.py').read_text(encoding='utf-8')); print(m.group(1) if m else '1.3.0')")"
+APP_VERSION="$(python3 -c "import re, pathlib; m = re.search(r'APP_VERSION\s*=\s*\"([^\"]+)\"', pathlib.Path('$REPO_ROOT/core/models.py').read_text(encoding='utf-8')); print(m.group(1) if m else '1.3.1')")"
 PKG_NAME="xiaomi-recovery-to-fastboot-studio"
 ARCH="amd64"
 DEB_PATH="$OUT_DIR/${PKG_NAME}_${APP_VERSION}_${ARCH}.deb"

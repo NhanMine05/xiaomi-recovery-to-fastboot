@@ -220,333 +220,111 @@ def generate_flash_script(
     primary_codename = codenames[0] if codenames else "unknown"
 
     early_physical, late_physical = split_physical_partitions(physical_partitions)
-    ordered_physical = early_physical + late_physical
     ordered_logical = order_logical_partitions(logical_partitions)
 
-    script_title = (
-        "CLEAN INSTALL (WIPE DATA)" if wipe_data else "UPDATE (KEEP USER DATA)"
-    )
-    mode_label = (
-        "Hybrid Fastboot (fastbootd)"
-        if mode == ConversionMode.HYBRID_FASTBOOTD
-        else "MiFlash Super Image (bootloader)"
-    )
+    lines: List[str] = []
 
-    lines: List[str] = [
-        "@echo off",
-        "setlocal EnableExtensions EnableDelayedExpansion",
-        f"title Xiaomi Fastboot Flasher - {primary_codename} - {script_title}",
-        "echo ============================================================================",
-        "echo   Xiaomi Recovery-to-Fastboot Studio - Safe Flash Script",
-        f"echo   Target Device : {primary_codename}",
-        f"echo   ROM Version   : {rom_version or 'N/A'}",
-        f"echo   Flash Mode    : {script_title}",
-        f"echo   Package Type  : {mode_label}",
-        "echo   Safety Policy : Bootloader relock is permanently disabled.",
-        "echo ============================================================================",
-        "echo.",
-        'set "SCRIPT_DIR=%~dp0"',
-        'if "%SCRIPT_DIR:~-1%"=="\\" set "SCRIPT_DIR=%SCRIPT_DIR:~0,-1%"',
-        'set "IMAGES_DIR=%SCRIPT_DIR%\\images"',
-        'set "FASTBOOT=%SCRIPT_DIR%\\platform-tools\\fastboot.exe"',
-        'if not exist "%FASTBOOT%" set "FASTBOOT=fastboot"',
-        'set "SKIPPED_COUNT=0"',
-        'set "SKIPPED_LIST="',
-        "",
-        "echo [1/4] Checking Fastboot connection, codename, anti-rollback, and CRC...",
-        'set "ACTUAL_DEVICE="',
-        'for /f "tokens=1,2 delims=: " %%A in (\'"%FASTBOOT%" %* getvar product 2^>^&1\') do (',
-        '    if /i "%%A"=="product" set "ACTUAL_DEVICE=%%B"',
-        ")",
-        'if defined ACTUAL_DEVICE set "ACTUAL_DEVICE=%ACTUAL_DEVICE: =%"',
-        'if not defined ACTUAL_DEVICE (',
-        "    echo [ERROR] Could not read device product via fastboot getvar product.",
-        "    echo         Ensure the phone is in Fastboot mode and USB drivers are installed.",
-        "    goto :error",
-        ")",
-        'set "CODENAME_MATCH=0"',
-    ]
-
-    for allowed in codenames:
-        lines.append(f'if /i "%ACTUAL_DEVICE%"=="{allowed}" set "CODENAME_MATCH=1"')
-
+    # Codename guard matching official Xiaomi flash_all.bat / flash_all_except_storage.bat
     if codenames:
-        allowed_display = " / ".join(codenames)
-        lines.extend(
-            [
-                'if "%CODENAME_MATCH%"=="0" (',
-                f'    echo Missmatching image and device',
-                f'    echo [ERROR] Device codename mismatch! Expected: {allowed_display} ^| Connected: %ACTUAL_DEVICE%',
-                "    echo         Flashing aborted to protect your device from hard-brick.",
-                "    goto :error",
-                ")",
-                f'echo [OK] Verified connected device: %ACTUAL_DEVICE% (matches {allowed_display})',
-            ]
-        )
-    else:
-        lines.append('echo [WARN] ROM codename metadata was unavailable. Connected device: %ACTUAL_DEVICE%')
+        pattern = " *\\| *".join(codenames) if len(codenames) > 1 else codenames[0]
+        if len(codenames) == 1:
+            lines.extend(
+                [
+                    f'fastboot %* getvar product 2>&1 | findstr /r /c:"^product: *{pattern}" || echo Missmatching image and device',
+                    f'fastboot %* getvar product 2>&1 | findstr /r /c:"^product: *{pattern}" || exit /B 1',
+                ]
+            )
+        else:
+            joined = " ".join(f'/c:"^product: *{c}"' for c in codenames)
+            lines.extend(
+                [
+                    f"fastboot %* getvar product 2>&1 | findstr /r {joined} || echo Missmatching image and device",
+                    f"fastboot %* getvar product 2>&1 | findstr /r {joined} || exit /B 1",
+                ]
+            )
 
-    # Official Xiaomi anti-rollback check (matching reference flash_all / flash_all_except_storage .bat)
     lines.extend(
         [
             "",
             "::check anti_version",
-            'if exist "%IMAGES_DIR%\\anti_version.txt" (',
-            '    for /f "usebackq" %%a in ("%IMAGES_DIR%\\anti_version.txt") do (set CURRENT_ANTI_VER=%%a)',
-            ")",
+            'if exist "%~dp0images\\anti_version.txt" (for /f "usebackq" %%a in ("%~dp0images\\anti_version.txt") do (set CURRENT_ANTI_VER=%%a))',
             "if [%CURRENT_ANTI_VER%] EQU [] set CURRENT_ANTI_VER=0",
-            'set "version="',
-            'for /f "tokens=2 delims=: " %%i in (\'"%FASTBOOT%" %* getvar anti 2^>^&1 ^| findstr /r /c:"anti:"\') do (set version=%%i)',
+            'for /f "tokens=2 delims=: " %%i in (\'fastboot %* getvar anti 2^>^&1 ^| findstr /r /c:"anti:"\') do (set version=%%i)',
             "if [%version%] EQU [] set version=0",
             'set anticheck="antirollback check pass"',
-            'if %version% GTR %CURRENT_ANTI_VER% set anticheck="Current device antirollback version is greater than this package"',
-            'echo %anticheck% | findstr /r /c:"pass" >nul || (echo "Antirollback check error" & goto :error)',
+            'if %version% GTR %CURRENT_ANTI_VER% set anticheck="Current device antirollback version is greater than this pakcage"',
+            'echo %anticheck% | findstr /r /c:"pass" || @echo "Antirollback check error" && exit /B 1',
         ]
     )
 
-    # Official Xiaomi security patch level check in keep-data script (only if metadata file exists)
     if not wipe_data:
         lines.extend(
             [
                 "",
                 "::check security patch level",
-                'if exist "%IMAGES_DIR%\\platform_security_patch.txt" (',
-                '    for /f "usebackq" %%a in ("%IMAGES_DIR%\\platform_security_patch.txt") do (set PACKAGE_SECURITY_PATCH_LEVEL_VER=%%a)',
-                '    for /f "delims=" %%a in (\'powershell -NoProfile -Command "$d = \'%PACKAGE_SECURITY_PATCH_LEVEL_VER%\'; (Get-Date $d - (Get-Date \'1970-01-01\')).TotalSeconds" 2^>nul\') do set "SECURITY_PATCH_LEVEL_VER=%%a"',
-                '    set "ver_string="',
-                '    for /f "tokens=2 delims=: " %%i in (\'"%FASTBOOT%" %* getvar security-patch-level 2^>^&1 ^| findstr /r /c:"security-patch-level:"\') do (set ver_string=%%i)',
-                '    if not defined ver_string (set "ver=0") else (',
-                '        for /f "delims=" %%a in (\'powershell -NoProfile -Command "$d = \'%ver_string%\'; (Get-Date $d - (Get-Date \'1970-01-01\')).TotalSeconds" 2^>nul\') do set "ver=%%a"',
-                "    )",
-                '    if defined ver if defined SECURITY_PATCH_LEVEL_VER if !ver! GTR !SECURITY_PATCH_LEVEL_VER! (',
-                '        echo "Current device security patch level (%ver_string%) is greater than this package (%PACKAGE_SECURITY_PATCH_LEVEL_VER%)"',
-                "        goto :error",
-                "    )",
+                'if exist "%~dp0images\\platform_security_patch.txt" (',
+                'for /f "usebackq" %%a in ("%~dp0images\\platform_security_patch.txt") do (set PACKAGE_SECURITY_PATCH_LEVEL_VER=%%a)',
+                'for /f "delims=" %%a in (\'powershell -Command "$dateString = \'%PACKAGE_SECURITY_PATCH_LEVEL_VER%\'; $date = Get-Date $dateString; ($date - (Get-Date \'1970-01-01\')).TotalSeconds"\') do set "SECURITY_PATCH_LEVEL_VER=%%a"',
+                'for /f "tokens=2 delims=: " %%i in (\'fastboot %* getvar security-patch-level 2^>^&1 ^| findstr /r /c:"security-patch-level:"\') do (set ver_string=%%i)',
+                'if [%ver_string%] EQU [] (set ver=0) else (for /f "delims=" %%a in (\'powershell -Command "$dateString = \'%ver_string%\'; $date = Get-Date $dateString; ($date - (Get-Date \'1970-01-01\')).TotalSeconds"\') do set "ver=%%a")',
+                'set secpatchlevelcheck="security patch level check pass"',
+                'if %ver% GTR %SECURITY_PATCH_LEVEL_VER% set secpatchlevelcheck="Current device security patch level version(%ver_string%)) is greater than this pakcage(%PACKAGE_SECURITY_PATCH_LEVEL_VER%)"',
+                'echo %secpatchlevelcheck% | findstr /r /c:"pass" || @echo "secpatchlevelcheck check error" && exit /B 1',
                 ")",
             ]
         )
 
-    # Optional CRC list flashing (matches official Xiaomi .bat)
     lines.extend(
         [
             "",
-            '"%FASTBOOT%" %* getvar crc 2>&1 | findstr /r /c:"^crc: 1" >nul',
+            'fastboot %* getvar crc 2>&1 | findstr /r /c:"^crc: 1"',
             "if %errorlevel% equ 0 (",
-            '    if exist "%IMAGES_DIR%\\crclist.txt" ("%FASTBOOT%" %* flash crclist "%IMAGES_DIR%\\crclist.txt" || goto :error)',
-            '    if exist "%IMAGES_DIR%\\sparsecrclist.txt" ("%FASTBOOT%" %* flash sparsecrclist "%IMAGES_DIR%\\sparsecrclist.txt" || goto :error)',
+            'fastboot %* flash crclist %~dp0images\\crclist.txt || @echo "Flash crclist error" && exit /B 1',
+            'fastboot %* flash sparsecrclist %~dp0images\\sparsecrclist.txt || @echo "Flash sparsecrclist error" && exit /B 1',
             ")",
+            "",
         ]
     )
 
-    lines.append("")
-    step_counter = 0
-
-    def _emit_physical_list(part_list: Sequence[str]) -> None:
-        nonlocal step_counter
+    def _emit_official_physical(part_list: Sequence[str]) -> None:
         for part in part_list:
             target = ab_target_name(part)
             if part.lower() == "imagefv":
-                step_counter += 1
-                lines.append("echo       Erasing imagefv_ab...")
-                _append_recoverable_step(
-                    lines,
-                    step_counter,
-                    "erase imagefv_ab",
-                    '"%FASTBOOT%" %* erase imagefv_ab',
-                )
-            step_counter += 1
-            lines.append(f"echo       Flashing {target}...")
-            _append_recoverable_step(
-                lines,
-                step_counter,
-                target,
-                _format_flash_command(target, f"{part}.img"),
+                lines.append('fastboot %* erase imagefv_ab || @echo "Erase imagefv error" && exit /B 1')
+            lines.append(
+                f'fastboot %* flash {target} %~dp0images/{part}.img || @echo "Flash {part} error" && exit 1'
             )
+
+    if any(p.lower() == "boot" for p in early_physical + late_physical):
+        lines.append('fastboot %* erase boot_ab || @echo "Erase boot error" && exit /B 1')
+
+    _emit_official_physical(early_physical)
 
     if mode == ConversionMode.HYBRID_FASTBOOTD:
-        lines.append("echo [2/4] Phase 1 (Bootloader): Flashing firmware partitions to both slots (_ab)...")
-        if any(p.lower() == "boot" for p in early_physical + late_physical):
-            step_counter += 1
-            _append_recoverable_step(
-                lines,
-                step_counter,
-                "erase boot_ab",
-                '"%FASTBOOT%" %* erase boot_ab',
-            )
-        _emit_physical_list(early_physical)
-
-        lines.extend(
-            [
-                "",
-                "echo [3/4] Phase 2 (fastbootd): Rebooting into userspace fastbootd...",
-            ]
-        )
-        step_counter += 1
-        _append_recoverable_step(
-            lines,
-            step_counter,
-            "reboot fastboot",
-            '"%FASTBOOT%" %* reboot fastboot',
-        )
-        lines.append("echo       Waiting for fastbootd logical partitions (flashing both _a and _b)...")
+        lines.append('fastboot %* reboot fastboot || @echo "Reboot fastbootd error" && exit 1')
         for part in ordered_logical:
             for slot in ("a", "b"):
                 target = f"{part}_{slot}"
-                step_counter += 1
-                lines.append(f"echo       Flashing {target}...")
-                _append_recoverable_step(
-                    lines,
-                    step_counter,
-                    target,
-                    _format_flash_command(target, f"{part}.img"),
+                lines.append(
+                    f'fastboot %* flash {target} %~dp0images/{part}.img || @echo "Flash {target} error" && exit 1'
                 )
-        if late_physical:
-            lines.append("echo       Flashing boot/vbmeta/recovery partitions to both slots (_ab)...")
-            _emit_physical_list(late_physical)
+        _emit_official_physical(late_physical)
     else:
-        lines.append("echo [2/4] Bootloader: Flashing firmware partitions to both slots (_ab)...")
-        if any(p.lower() == "boot" for p in early_physical + late_physical):
-            step_counter += 1
-            _append_recoverable_step(
-                lines,
-                step_counter,
-                "erase boot_ab",
-                '"%FASTBOOT%" %* erase boot_ab',
-            )
-        _emit_physical_list(early_physical)
-
-        lines.extend(
-            [
-                "",
-                "echo [3/4] Bootloader: Flashing sparse super.img...",
-                'if not exist "%IMAGES_DIR%\\super.img" (',
-                "    echo [ERROR] images\\super.img not found!",
-                "    goto :error",
-                ")",
-            ]
-        )
-        step_counter += 1
-        _append_recoverable_step(
-            lines,
-            step_counter,
-            "super",
-            '"%FASTBOOT%" %* flash super "%IMAGES_DIR%\\super.img"',
-        )
+        lines.append('fastboot %* flash super %~dp0images/super.img || @echo "Flash super error" && exit 1')
         if wipe_data:
-            lines.append("echo       Clean install selected: erasing metadata and userdata...")
-            step_counter += 1
-            _append_recoverable_step(
-                lines,
-                step_counter,
-                "erase metadata",
-                '"%FASTBOOT%" %* erase metadata',
-            )
-            lines.append('if exist "%IMAGES_DIR%\\metadata.img" (')
-            step_counter += 1
-            _append_recoverable_step(
-                lines,
-                step_counter,
-                "metadata",
-                _format_flash_command("metadata", "metadata.img"),
-            )
-            lines.append(")")
-            lines.append('if exist "%IMAGES_DIR%\\userdata.img" (')
-            step_counter += 1
-            _append_recoverable_step(
-                lines,
-                step_counter,
-                "userdata",
-                _format_flash_command("userdata", "userdata.img"),
-            )
-            lines.append(") else (")
-            step_counter += 1
-            _append_recoverable_step(
-                lines,
-                step_counter,
-                "erase userdata",
-                '"%FASTBOOT%" %* erase userdata',
-            )
-            lines.append(")")
-        if late_physical:
-            lines.append("echo       Flashing rescue/misc/vbmeta/boot partitions to both slots (_ab)...")
-            _emit_physical_list(late_physical)
+            lines.append('fastboot %* erase metadata || @echo "Erase metadata error" && exit 1')
+            lines.append('if exist "%~dp0images\\metadata.img" fastboot %* flash metadata %~dp0images/metadata.img || @echo "Flash metadata error" && exit 1')
+            lines.append('if exist "%~dp0images\\userdata.img" (fastboot %* flash userdata %~dp0images/userdata.img || @echo "Flash userdata error" && exit 1) else (fastboot %* erase userdata || @echo "Erase userdata error" && exit 1)')
+        _emit_official_physical(late_physical)
 
-    lines.extend(
-        [
-            "",
-            "echo [4/4] Finalizing active slot and rebooting...",
-        ]
-    )
-    step_counter += 1
-    _append_recoverable_step(
-        lines,
-        step_counter,
-        "set_active a",
-        '"%FASTBOOT%" %* set_active a',
-    )
+    lines.append('fastboot %* set_active a || @echo "Set active a error" && exit 1')
 
     if wipe_data and mode == ConversionMode.HYBRID_FASTBOOTD:
-        lines.append("echo       Clean install selected: erasing metadata and userdata...")
-        step_counter += 1
-        _append_recoverable_step(
-            lines,
-            step_counter,
-            "erase metadata",
-            '"%FASTBOOT%" %* erase metadata',
-        )
-        step_counter += 1
-        _append_recoverable_step(
-            lines,
-            step_counter,
-            "erase userdata",
-            '"%FASTBOOT%" %* erase userdata',
-        )
-    elif not wipe_data:
-        lines.append("echo       Update mode: preserving userdata and metadata.")
+        lines.append('fastboot %* erase metadata || @echo "Erase metadata error" && exit 1')
+        lines.append('fastboot %* erase userdata || @echo "Erase userdata error" && exit 1')
 
-    lines.extend(
-        [
-            '"%FASTBOOT%" %* reboot || goto :error',
-            "echo.",
-            "echo ============================================================================",
-            'if "!SKIPPED_COUNT!"=="0" (',
-            "    echo   [SUCCESS] Flashing completed safely. Your device is now rebooting.",
-            ") else (",
-            '    echo   [WARN] Flashing finished with !SKIPPED_COUNT! skipped step^(s^): !SKIPPED_LIST!',
-            ")",
-            "echo ============================================================================",
-            "pause",
-            "exit /b 0",
-            "",
-            ":ask_on_error",
-            'set "FAILED_PART=%~1"',
-            "echo.",
-            "echo ----------------------------------------------------------------------------",
-            'echo [ERROR] Partition/step failed: !FAILED_PART!',
-            "echo         [S] Skip this partition and continue flashing",
-            "echo         [R] Retry this partition",
-            "echo         [A] Abort flashing now",
-            "echo ----------------------------------------------------------------------------",
-            'choice /c SRA /n /m "Choose [S]kip / [R]etry / [A]bort: "',
-            'if errorlevel 3 set "ERR_ACTION=ABORT"& exit /b 0',
-            'if errorlevel 2 set "ERR_ACTION=RETRY"& exit /b 0',
-            'set "ERR_ACTION=SKIP"',
-            'set /a SKIPPED_COUNT+=1',
-            'if defined SKIPPED_LIST (set "SKIPPED_LIST=!SKIPPED_LIST!, !FAILED_PART!") else (set "SKIPPED_LIST=!FAILED_PART!")',
-            'echo [WARN] Skipped "!FAILED_PART!". Continuing remaining partitions...',
-            "exit /b 0",
-            "",
-            ":error",
-            "echo.",
-            "echo ============================================================================",
-            "echo   [FAILED] Flashing stopped due to an error above.",
-            "echo            Do NOT relock the bootloader. Inspect the log and retry.",
-            "echo ============================================================================",
-            "pause",
-            "exit /b 1",
-            "",
-        ]
-    )
+    lines.append('fastboot %* reboot || @echo "Reboot error" && exit 1')
+    lines.append("")
 
     script_text = "\r\n".join(lines)
     _assert_no_lock_commands(script_text)

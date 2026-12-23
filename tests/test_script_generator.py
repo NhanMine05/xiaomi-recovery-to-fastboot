@@ -24,37 +24,25 @@ def test_hybrid_flash_all_contains_codename_guard_fastbootd_and_wipe_never_lock(
         rom_version="OS1.0.12.0.UMLMIXM",
     )
 
-    # Embedded codename guard
+    # Embedded codename guard (official Xiaomi MiFlash format)
     assert "getvar product" in script
-    assert 'if /i "%ACTUAL_DEVICE%"=="corot"' in script
-    assert 'if /i "%ACTUAL_DEVICE%"=="corot_global"' in script
-
-    # Interactive error recovery handler (Skip / Retry / Abort) for partition flashes
-    assert ":ask_on_error" in script
-    assert "choice /c SRA" in script
-    assert 'call :ask_on_error "boot_ab"' in script
-    assert 'call :ask_on_error "system_a"' in script
-    assert 'call :ask_on_error "system_b"' in script
+    assert 'product: *corot' in script
+    assert 'product: *corot_global' in script
+    assert "Missmatching image and device" in script
     assert "anti_version.txt" in script
     assert "erase boot_ab" in script
-
-    # Codename mismatch must remain strictly non-skippable (goes straight to :error)
-    mismatch_block = script[
-        script.index('if "%CODENAME_MATCH%"=="0"') : script.index("Phase 1 (Bootloader)")
-    ]
-    assert "goto :error" in mismatch_block
-    assert "ask_on_error" not in mismatch_block
+    assert "@echo off" not in script
 
     # Official Xiaomi order: firmware (_ab) -> reboot fastboot -> logical (_a + _b) -> late boot/vbmeta (_ab) -> set_active -> wipe -> reboot
     idx_modem = script.index("flash modem_ab")
-    idx_reboot_fb = script.index('"%FASTBOOT%" %* reboot fastboot')
+    idx_reboot_fb = script.index("fastboot %* reboot fastboot")
     idx_sys_a = script.index("flash system_a")
     idx_sys_b = script.index("flash system_b")
     idx_boot = script.index("flash boot_ab")
-    idx_set_active = script.index('"%FASTBOOT%" %* set_active a')
-    idx_erase_meta = script.index('"%FASTBOOT%" %* erase metadata')
-    idx_erase_user = script.index('"%FASTBOOT%" %* erase userdata')
-    idx_reboot = script.rindex('"%FASTBOOT%" %* reboot')
+    idx_set_active = script.index("fastboot %* set_active a")
+    idx_erase_meta = script.index("fastboot %* erase metadata")
+    idx_erase_user = script.index("fastboot %* erase userdata")
+    idx_reboot = script.rindex("fastboot %* reboot")
 
     assert (
         idx_modem
@@ -90,9 +78,9 @@ def test_hybrid_flash_keep_data_preserves_userdata_and_never_injects_vbmeta_avb_
     )
 
     # vbmeta partitions flash to both slots (_ab) cleanly without --disable-verity / --disable-verification
-    assert '"%FASTBOOT%" flash vbmeta_ab ' in script
-    assert '"%FASTBOOT%" flash vbmeta_system_ab ' in script
-    assert '"%FASTBOOT%" flash vbmeta_vendor_ab ' in script
+    assert "fastboot %* flash vbmeta_ab " in script
+    assert "fastboot %* flash vbmeta_system_ab " in script
+    assert "fastboot %* flash vbmeta_vendor_ab " in script
     assert "platform_security_patch.txt" in script
     assert "--disable-verity" not in script
     assert "--disable-verification" not in script
@@ -117,8 +105,8 @@ def test_miflash_super_script_flashes_super_in_bootloader_without_fastbootd() ->
     )
 
     assert "getvar product" in script
-    assert 'if /i "%ACTUAL_DEVICE%"=="houji"' in script
-    assert 'flash super "%IMAGES_DIR%\\super.img"' in script
+    assert 'product: *houji' in script
+    assert "fastboot %* flash super %~dp0images/super.img" in script
     assert "reboot fastboot" not in script.lower()
     assert "flash system_a" not in script.lower()
     assert "--disable-verity" not in script
