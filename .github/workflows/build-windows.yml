@@ -157,6 +157,9 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
+      - name: Checkout repository for release notes
+        uses: actions/checkout@v4
+
       - name: Download Windows artifact
         uses: actions/download-artifact@v4
         with:
@@ -174,9 +177,6 @@ jobs:
         with:
           name: XiaomiRecoveryToFastbootStudio-linux-deb
           path: release-assets
-
-      - name: Checkout repository for release notes
-        uses: actions/checkout@v4
 
       - name: Publish GitHub Release on tag push
         uses: softprops/action-gh-release@v2
