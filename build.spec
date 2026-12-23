@@ -14,6 +14,7 @@ datas = [
     (str(project_root / "ui" / "assets" / "check.svg"), "ui/assets"),
     (str(project_root / "ui" / "assets" / "minus.svg"), "ui/assets"),
     (str(project_root / "ui" / "assets" / "chevron_down.svg"), "ui/assets"),
+    (str(project_root / "ui" / "assets" / "app_icon.ico"), "ui/assets"),
 ]
 
 # Bundle local Qualcomm / MediaTek / Google USB driver packages from ./drivers/ on Windows only
@@ -86,4 +87,5 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
+    icon=str(project_root / "ui" / "assets" / "app_icon.ico") if is_windows else None,
 )
