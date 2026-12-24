@@ -264,7 +264,7 @@ class FlashPage(QWidget):
         mode_lay.addWidget(self._update_card)
         mode_lay.addWidget(self._clean_card)
 
-        # Hairline divider + Direct Flash options (skip abl, init_boot, modem/modemfirmware, boot.img, auto-reboot)
+        # Hairline divider + Direct Flash options (skip abl, init_boot, modem, modemfirmware, boot.img, auto-reboot)
         opt_divider = QFrame()
         opt_divider.setProperty("divider", "horizontal")
         mode_lay.addWidget(opt_divider)
@@ -290,6 +290,10 @@ class FlashPage(QWidget):
         self._skip_modem_chk.setCursor(Qt.CursorShape.PointingHandCursor)
         self._skip_modem_chk.toggled.connect(self._on_flash_options_changed)
 
+        self._skip_modemfirmware_chk = QCheckBox()
+        self._skip_modemfirmware_chk.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._skip_modemfirmware_chk.toggled.connect(self._on_flash_options_changed)
+
         self._skip_boot_chk = QCheckBox()
         self._skip_boot_chk.setCursor(Qt.CursorShape.PointingHandCursor)
         self._skip_boot_chk.toggled.connect(self._on_flash_options_changed)
@@ -297,7 +301,8 @@ class FlashPage(QWidget):
         skip_grid.addWidget(self._skip_abl_chk, 0, 0)
         skip_grid.addWidget(self._skip_init_boot_chk, 0, 1)
         skip_grid.addWidget(self._skip_modem_chk, 1, 0)
-        skip_grid.addWidget(self._skip_boot_chk, 1, 1)
+        skip_grid.addWidget(self._skip_modemfirmware_chk, 1, 1)
+        skip_grid.addWidget(self._skip_boot_chk, 2, 0)
         skip_grid.setColumnStretch(0, 1)
         skip_grid.setColumnStretch(1, 1)
         mode_lay.addLayout(skip_grid)
@@ -507,6 +512,7 @@ class FlashPage(QWidget):
         self._skip_abl_chk.setText(t("flash.skip_abl_chk"))
         self._skip_init_boot_chk.setText(t("flash.skip_init_boot_chk"))
         self._skip_modem_chk.setText(t("flash.skip_modem_chk"))
+        self._skip_modemfirmware_chk.setText(t("flash.skip_modemfirmware_chk"))
         self._skip_boot_chk.setText(t("flash.skip_boot_chk"))
         self._auto_reboot_chk.setText(t("flash.auto_reboot_chk"))
 
@@ -602,7 +608,9 @@ class FlashPage(QWidget):
         if self._skip_init_boot_chk.isChecked():
             skips.append("init_boot")
         if self._skip_modem_chk.isChecked():
-            skips.extend(["modem", "modemfirmware"])
+            skips.append("modem")
+        if self._skip_modemfirmware_chk.isChecked():
+            skips.append("modemfirmware")
         if self._skip_boot_chk.isChecked():
             skips.append("boot")
         return skips
@@ -816,6 +824,7 @@ class FlashPage(QWidget):
         self._skip_abl_chk.setEnabled(not running)
         self._skip_init_boot_chk.setEnabled(not running)
         self._skip_modem_chk.setEnabled(not running)
+        self._skip_modemfirmware_chk.setEnabled(not running)
         self._skip_boot_chk.setEnabled(not running)
         self._auto_reboot_chk.setEnabled(not running)
 

@@ -44,7 +44,7 @@ Công cụ đa nền tảng (**Windows 10/11 & Linux x64**) giúp chuyển đổ
 - **Tải ứng dụng tại [GitHub Releases](https://github.com/NhanMine05/xiaomi-recovery-to-fastboot/releases/latest):**
   - **Windows 10/11 (x64):** `XiaomiRecoveryToFastbootStudio.exe`
   - **Linux CachyOS / Arch (x64):** `XiaomiRecoveryToFastbootStudio-linux-x64.tar.gz` *(hoặc cài native bằng `packaging/linux/PKGBUILD`)*
-  - **Linux Ubuntu / Debian / Mint (amd64):** `xiaomi-recovery-to-fastboot-studio_1.3.1_amd64.deb`
+  - **Linux Ubuntu / Debian / Mint (amd64):** `xiaomi-recovery-to-fastboot-studio_1.3.2_amd64.deb`
 - Điện thoại Xiaomi / Redmi / POCO **đã mở khóa Bootloader** (nếu flash ROM / `.img`).
 - Tệp Recovery `ROM.zip` (chứa `payload.bin`) **đúng mã máy (codename)**.
 - Cáp USB truyền dữ liệu ổn định và pin điện thoại trên **60%**.
@@ -132,7 +132,7 @@ output/
   ```
 - **Ubuntu / Debian / Linux Mint (gói `.deb`):**
   ```bash
-  sudo apt install ./xiaomi-recovery-to-fastboot-studio_1.3.1_amd64.deb
+  sudo apt install ./xiaomi-recovery-to-fastboot-studio_1.3.2_amd64.deb
   xiaomi-recovery-to-fastboot
   ```
 
@@ -163,7 +163,7 @@ A cross-platform (**Windows 10/11 & Linux x64**) desktop workstation for convert
 - **Download from [GitHub Releases](https://github.com/NhanMine05/xiaomi-recovery-to-fastboot/releases/latest):**
   - **Windows 10/11 (x64):** `XiaomiRecoveryToFastbootStudio.exe`
   - **Linux CachyOS / Arch (x64):** `XiaomiRecoveryToFastbootStudio-linux-x64.tar.gz` *(or native `packaging/linux/PKGBUILD`)*
-  - **Linux Ubuntu / Debian / Mint (amd64):** `xiaomi-recovery-to-fastboot-studio_1.3.1_amd64.deb`
+  - **Linux Ubuntu / Debian / Mint (amd64):** `xiaomi-recovery-to-fastboot-studio_1.3.2_amd64.deb`
 - A Xiaomi / Redmi / POCO device with an **unlocked bootloader** (for ROM / `.img` flashing).
 - A `payload.bin`-based Recovery `ROM.zip` matching your exact **device codename**.
 - A reliable data-transfer USB cable and battery level above **60%**.
@@ -251,7 +251,7 @@ output/
   ```
 - **Ubuntu / Debian / Linux Mint (`.deb`):**
   ```bash
-  sudo apt install ./xiaomi-recovery-to-fastboot-studio_1.3.1_amd64.deb
+  sudo apt install ./xiaomi-recovery-to-fastboot-studio_1.3.2_amd64.deb
   xiaomi-recovery-to-fastboot
   ```
 
